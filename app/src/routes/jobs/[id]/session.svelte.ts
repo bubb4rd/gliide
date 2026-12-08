@@ -69,6 +69,13 @@ export interface Step {
   ms: number;
 }
 
+/** One skill question's answer in a batch (`Session.answerMany`). */
+export interface SkipAnswer {
+  index: number;
+  yes: boolean;
+  at?: { entry: string; name: string };
+}
+
 /** What a click on a row's checkbox asks for, from the state it shows. */
 function nextDecision(state: ChangeState): Decision | null {
   switch (state) {
@@ -323,21 +330,48 @@ export class Session {
    * with that skill confirmed (resolves with the new turn); no leaves it out. Either way the question is answered. With
    * `at` (a bank entry, and its name), yes is kept there as a fact first, so no review asks about it there again.
    */
-  async answer(
+  answer(
     turn: Turn,
     index: number,
     yes: boolean,
     at?: { entry: string; name: string },
   ): Promise<Turn | null> {
-    const skip = turn.skipped[index];
-    if (!skip?.term || skip.answer) return null;
-    const term = skip.term;
-    if (yes && at && !(await this.#edit((id) => keepFact(id, at.entry, term)))) return null;
-    skip.answer = yes ? "yes" : "no";
-    if (at) skip.at = at.name;
+    return this.answerMany(turn, [{ index, yes, at }]);
+  }
+
+  /**
+   * Answers one or more skills the agent left out in one round-trip: each `yes` with `at` is kept on that bank entry
+   * as a fact first, every item records its answer (`yes` / `no`), and if any was `yes`, the same ask goes out once
+   * with all newly confirmed skills added.
+   */
+  async answerMany(turn: Turn, answers: SkipAnswer[]): Promise<Turn | null> {
+    const valid = answers.flatMap((a) => {
+      const skip = turn.skipped[a.index];
+      return skip?.term && !skip.answer ? [{ ...a, skip, term: skip.term }] : [];
+    });
+    if (!valid.length) return null;
+    const anyYes = valid.some((a) => a.yes);
+    if (anyYes && this.instructing) return null;
+
+    const seenFact = new Set<string>();
+    for (const a of valid) {
+      if (!a.yes || !a.at) continue;
+      const key = `${a.at.entry}\0${a.term.toLowerCase()}`;
+      if (seenFact.has(key)) continue;
+      seenFact.add(key);
+      if (!(await this.#edit((id) => keepFact(id, a.at!.entry, a.term)))) return null;
+    }
+
+    const yesTerms: string[] = [];
+    for (const a of valid) {
+      a.skip.answer = a.yes ? "yes" : "no";
+      if (a.yes && a.at) a.skip.at = a.at.name;
+      if (a.yes) yesTerms.push(a.term);
+    }
     this.#saveThread();
-    if (!yes) return null;
-    const confirmed = [...(turn.confirmed ?? []), term];
+    if (!yesTerms.length) return null;
+
+    const confirmed = [...(turn.confirmed ?? []), ...yesTerms];
     return this.instruct(turn.ask, turn.scope, [...new Map(confirmed.map((t) => [t.toLowerCase(), t])).values()]);
   }
 

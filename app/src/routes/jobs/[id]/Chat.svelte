@@ -40,7 +40,8 @@
   import PlanCard from "./PlanCard.svelte";
   import { editTarget, placeOf } from "./place";
   import { find, proposalState, type Session } from "./session.svelte";
-  import { pieces, trimmed, type Mention, type Turn } from "./thread";
+  import SkipBatch, { type BatchChoice } from "./SkipBatch.svelte";
+  import { pieces, trimmed, type Mention, type Turn, type TurnSkip } from "./thread";
 
   interface Props {
     s: Session;
@@ -238,6 +239,35 @@
     if (yes) follow();
     const name = atOptions.find((o) => o.value === entry)?.label;
     void s.answer(t, i, yes, entry && name ? { entry, name } : undefined);
+  }
+
+  /** Answers a batch of skipped skill questions in one round-trip. */
+  async function answerBatch(t: Turn, choices: BatchChoice[]) {
+    if (choices.some((c) => c.yes)) follow();
+    await s.answerMany(
+      t,
+      choices.map((c) => {
+        const name = c.entry ? atOptions.find((o) => o.value === c.entry)?.label : undefined;
+        return {
+          index: c.index,
+          yes: c.yes,
+          at: c.yes && c.entry && name ? { entry: c.entry, name } : undefined,
+        };
+      }),
+    );
+  }
+
+  /** Groups a turn's skipped items so 2+ unanswered (or 2+ answered) skills collapse into one card. */
+  function partitionSkips(t: Turn) {
+    const unanswered: { skip: TurnSkip; index: number }[] = [];
+    const answered: TurnSkip[] = [];
+    const other: TurnSkip[] = [];
+    t.skipped.forEach((skip, index) => {
+      if (skip.term && !skip.answer) unanswered.push({ skip, index });
+      else if (skip.term && skip.answer) answered.push(skip);
+      else other.push(skip);
+    });
+    return { unanswered, answered, other };
   }
 
   // ── Moving between cards ──
@@ -516,44 +546,36 @@
                         onescape={() => composer?.focus()}
                       />
                     {/each}
-                    {#each turn.skipped as skip, i (i)}
-                      <div class="left-out">
-                        <Icon icon={TriangleAlert} weight="medium" />
-                        <div class="left-out__text">
-                          {#if skip.term && !skip.answer}
-                            <p class="left-out__what">{skip.what}</p>
-                            {#if skip.why}<p class="left-out__why">{skip.why}</p>{/if}
-                            <div class="left-out__ask">
-                              <span class="left-out__question">Do you have {skip.term} experience?</span>
-                              <Menu
-                                value={null as string | null}
-                                options={atOptions}
-                                label="Where you have {skip.term} experience"
-                                size="sm"
-                                disabled={!ready || busy || !targets}
-                                onchange={(entry) => answer(turn, i, true, entry ?? NOWHERE)}
-                              >
-                                {#snippet trigger()}Yes, at…{/snippet}
-                              </Menu>
-                              <Button variant="ghost" size="sm" disabled={!ready} onclick={() => answer(turn, i, false)}
-                                >No</Button
-                              >
-                            </div>
-                          {:else}
-                            <p class="left-out__what">{skip.what} <span>· left out</span></p>
-                            {#if skip.answer === "yes"}
-                              <p class="left-out__why">
-                                You have {skip.term} experience{#if skip.at}{" "}at {skip.at}, kept in Experience{/if}:
-                                asked again with it below
-                              </p>
-                            {:else}
-                              {#if skip.why}<p class="left-out__why">{skip.why}</p>{/if}
-                              {#if skip.answer === "no"}<p class="left-out__why">You don’t have {skip.term} experience</p>{/if}
-                            {/if}
-                          {/if}
-                        </div>
-                      </div>
-                    {/each}
+                    {#if turn.skipped.length}
+                      {@const { unanswered, answered, other } = partitionSkips(turn)}
+                      {#if unanswered.length < 2 && answered.length < 2}
+                        {#each turn.skipped as skip, i (i)}
+                          {@render skipCard(turn, skip, i)}
+                        {/each}
+                      {:else}
+                        {#each other as skip, i (i)}
+                          {@render skipCard(turn, skip, -1)}
+                        {/each}
+                        {#if answered.length === 1}
+                          {@render skipCard(turn, answered[0], -1)}
+                        {:else if answered.length >= 2}
+                          {@render settledSkips(answered)}
+                        {/if}
+                        {#if unanswered.length === 1}
+                          {@render skipCard(turn, unanswered[0].skip, unanswered[0].index)}
+                        {:else if unanswered.length >= 2}
+                          <SkipBatch
+                            items={unanswered}
+                            {atOptions}
+                            nowhere={NOWHERE}
+                            {ready}
+                            {busy}
+                            hasTargets={Boolean(targets)}
+                            onsubmit={(choices) => answerBatch(turn, choices)}
+                          />
+                        {/if}
+                      {/if}
+                    {/if}
                   </div>
                 {/if}
 
@@ -685,6 +707,84 @@
         />
       {/if}
     </span>
+  </div>
+{/snippet}
+
+{#snippet skipCard(turn: Turn, skip: TurnSkip, i: number)}
+  <div class="left-out">
+    <Icon icon={TriangleAlert} weight="medium" />
+    <div class="left-out__text">
+      {#if skip.term && !skip.answer}
+        <p class="left-out__what">{skip.what}</p>
+        {#if skip.why}<p class="left-out__why">{skip.why}</p>{/if}
+        <div class="left-out__ask">
+          <span class="left-out__question">Do you have {skip.term} experience?</span>
+          <Menu
+            value={null as string | null}
+            options={atOptions}
+            label="Where you have {skip.term} experience"
+            size="sm"
+            disabled={!ready || busy || !targets}
+            onchange={(entry) => answer(turn, i, true, entry ?? NOWHERE)}
+          >
+            {#snippet trigger()}Yes, at…{/snippet}
+          </Menu>
+          <Button variant="ghost" size="sm" disabled={!ready} onclick={() => answer(turn, i, false)}>No</Button>
+        </div>
+      {:else}
+        <p class="left-out__what">{skip.what} <span class="left-out__tag">· left out</span></p>
+        {#if skip.answer === "yes"}
+          <p class="left-out__why">
+            You have {skip.term} experience{#if skip.at}{" "}at {skip.at}, kept in Experience{/if}: asked again with it
+            below
+          </p>
+        {:else}
+          {#if skip.why}<p class="left-out__why">{skip.why}</p>{/if}
+          {#if skip.answer === "no"}<p class="left-out__why">You don’t have {skip.term} experience</p>{/if}
+        {/if}
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet settledSkips(items: TurnSkip[])}
+  {@const yes = items.filter((s) => s.answer === "yes")}
+  {@const no = items.filter((s) => s.answer === "no")}
+  {@const allTerms = items.map((s) => s.term).join(", ")}
+  {@const allSameAt = yes.length === items.length && yes.every((s) => (s.at ?? "") === (yes[0].at ?? ""))}
+  <div class="left-out">
+    <Icon icon={TriangleAlert} weight="medium" />
+    <div class="left-out__text">
+      {#if allSameAt}
+        <p class="left-out__what">{allTerms} <span class="left-out__tag">· left out</span></p>
+        <p class="left-out__why">
+          You have experience with them{#if yes[0].at}{" "}at {yes[0].at}, kept in Experience{/if}: asked again with them
+          below
+        </p>
+      {:else if no.length === items.length}
+        <p class="left-out__what">{allTerms} <span class="left-out__tag">· left out</span></p>
+        <p class="left-out__why">You don’t have experience with them</p>
+      {:else}
+        <p class="left-out__what"><span class="num">{items.length}</span> skills <span class="left-out__tag">· left out</span></p>
+        <ul class="left-out__list">
+          {#each items as skip, i (i)}
+            <li>
+              <span class="left-out__item-term">{skip.what}</span>
+              <span class="left-out__item-status">
+                {#if skip.answer === "yes"}
+                  {skip.at ? `at ${skip.at}, kept in Experience` : "this ask only"}
+                {:else}
+                  don’t have it
+                {/if}
+              </span>
+            </li>
+          {/each}
+        </ul>
+        {#if yes.length}
+          <p class="left-out__why">Asked again with {yes.length === 1 ? yes[0].term : "them"} below</p>
+        {/if}
+      {/if}
+    </div>
   </div>
 {/snippet}
 
@@ -936,11 +1036,33 @@
     font-weight: var(--weight-medium);
     color: var(--ink);
   }
-  .left-out__what span {
+  .left-out__tag {
     color: var(--warn);
   }
   .left-out__why {
     margin-top: var(--space-0-5);
+    color: var(--ink-2);
+  }
+  .left-out__list {
+    display: grid;
+    gap: var(--space-0-5);
+    margin: var(--space-1) 0;
+    padding: 0;
+    list-style: none;
+  }
+  .left-out__list li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-1-5);
+    font-size: var(--text-sm);
+    line-height: var(--leading-sm);
+    color: var(--ink-2);
+  }
+  .left-out__item-term {
+    font-weight: var(--weight-medium);
+    color: var(--ink);
+  }
+  .left-out__item-status {
     color: var(--ink-2);
   }
   .left-out__ask {
