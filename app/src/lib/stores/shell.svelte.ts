@@ -11,6 +11,7 @@ export type SettingsPane =
   | "activity"
   | "feed"
   | "sources"
+  | "sync"
   | "notifications"
   | "export"
   | "appearance"

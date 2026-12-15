@@ -188,13 +188,34 @@ Three initial-link scenarios when a user connects a repo in Settings -> Sync:
 1. **New / empty repo, existing local data (Backup bootstrap):**
    - gliide confirms `private == true`, initializes `README.md` + `gliide.json`, and pushes the full projected snapshot in one commit.
 2. **Existing gliide repo, fresh install (Restore on a new machine):**
-   - Offered both in `/welcome` ("Restore from GitHub" alongside "Import a resume") and in Settings -> Sync.
-   - Downloads the tree, validates every file, hydrates `gliide.sqlite` in a single SQLite transaction, sets `onboarded = true` if a bank exists, and reports what was restored (e.g. `1 bank, 3 masters, 14 stories, 28 applications`).
+   - Offered both in `/welcome` (**Restore from GitHub** on the Experience step, alongside importing a resume) and in Settings -> Sync.
+   - Downloads the tree, validates every file, hydrates `gliide.sqlite` in a single SQLite transaction, applies synced portable settings, and reports what was restored (e.g. `1 bank, 3 masters, 14 stories, 28 applications`).
 3. **Non-empty gliide repo AND non-empty local store:**
    - Prompts explicitly before moving any data:
      - **Merge both** (union records by ID; prompt on conflicts in `bank.json` / matching master IDs)
      - **Replace this device with GitHub** (creates a local timestamped backup of `gliide.sqlite` first)
      - **Replace GitHub with this device** (new commit on top of remote head—Git history preserves the old remote state)
+
+### Onboarding (`/welcome`) Restore Flow
+
+When someone opens gliide on a new machine (or reinstalls), they should be able to pull their data immediately during setup instead of importing a PDF and re-entering everything later:
+
+- **Placement:** Step 2 (`Experience`, `/welcome?step=resume`), directly under the resume `FileDrop` in the **Other ways to start** card (above **Build a resume with your agent**).
+- **Works without an agent:** Unlike importing a PDF/DOCX resume (which runs the `Import` model call), restoring from GitHub needs no agent CLI installed or signed in. Even when the `agentMissing` notice is shown, **Restore from GitHub** remains immediately available.
+- **Step-by-step restore UX (2C-2 Split Connect — Unified Two-Pane):**
+  1. **Connect:** Clicking **Connect…** on **Restore from GitHub** opens the inline auth card without leaving `/welcome`: OAuth Device Flow (when `GLIIDE_GITHUB_CLIENT_ID` is configured) or Fine-Grained PAT (with a pre-filled GitHub link scoping `Contents: Read and write` + `Metadata: Read-only`). The token is stored only in the OS credential store (`keyring`).
+  2. **Pick & verify repo:** Auto-lists accessible private repositories and defaults to `<username>/gliide-data` (or lets the user switch/enter `owner/repo`). gliide runs `preview_repo` (`ensure_private`) and blocks public repositories with a clear explanation.
+  3. **Unified two-pane preview & selective restore:** Left pane holds repository selection and three category checkboxes (`Experience & stories`, `Applications & notes`, `Preferences & feed`, backed by `ImportSelection`). Right pane displays the live validated **Backup preview** (`Verified` badge, owner name, experience bank entries/bullets, master titles, story/application counts, and latest commit message) before touching SQLite.
+  4. **Hydrate:** Clicking **Restore to this device** runs `pull_restore_selected` transactionally into `gliide.sqlite`, reloads `app.library`, `app.settings` (applying theme/feed preferences immediately), jobs, applications, and feed, and returns to Step 2 showing the restored bank card with the `Restored from owner/gliide-data` status strip.
+- **How the remaining `/welcome` steps adapt after restore:**
+  - **What it says (`says`):** Pre-filled with the restored bank's auto-derived filters plus any synced custom feed filters and watchlist boards from `settings.json`.
+  - **Agents (`agent`):** Still shown because agent CLI binaries and logins are machine-local (never synced); pre-selects the synced default role agent so the user can verify it's installed and signed in on this device.
+  - **Appearance (`look`):** Pre-selected to the synced theme from `settings.json` (applied immediately upon restore).
+  - **Ready (`ready`):** Summarizes the restored bank, connected GitHub repo (`Synced with owner/gliide-data`), feed filters, and local agent status. Users who already have an agent ready can also use **Skip setup** right after restoring to jump straight to Home.
+- **Edge cases:**
+  - **Empty repo chosen during onboarding:** Tell the user the repo has no gliide data yet, and offer to keep it linked for backup after they import a resume (or pick another repo).
+  - **Invalid hand-edited JSON in the repo:** Never write partial data to SQLite; surface `{path}: {message}` with **Open file on GitHub** and **Try again**.
+  - **Local bank already exists:** Once a bank is present on Step 2, connecting a non-empty repo routes through the standard Scenario 3 prompt (**Merge both** / **Replace this device** / **Replace GitHub**) in Settings -> Sync.
 
 ## Proposed Implementation Architecture
 
@@ -207,17 +228,17 @@ Pure Rust, testable offline against an in-memory mock `Remote` trait (no GitHub 
 - `github.rs` — `Remote` implementation over `reqwest` using GitHub REST + Git Data API, ETag support, privacy check, repo creation, and OAuth Device Flow polling.
 - `engine.rs` — Orchestrates pull -> validate -> merge -> apply -> push with retry on fast-forward `422`.
 
-### App Integration (`app/src-tauri/src/sync.rs`)
+### App Integration (`app/src-tauri/src/sync.rs` + `app/src/lib/SyncRestore.svelte` + `app/src/routes/settings/Sync.svelte`)
 
 - Keychain storage via `keyring` (`service = "dev.bubb4rd.gliide"`, `account = "github-sync-token"`).
-- Store migration (schema 20): adds `sync_state` and `sync_tree` tables in `crates/resume-store`.
-- Background coordinator: debounced push queue, launch/focus pull, bounded quit flush, `sync` Tauri event for live sidebar/Settings status.
-- Settings -> Sync pane (and optional Restore entry point in `/welcome`): connect via Device Flow or PAT, pick or create a private repo, sync status, last commit link, Sync now, conflict resolution sheet, Disconnect (clears Keychain token; leaves both local SQLite and GitHub repo untouched).
+- Local `sync_state` and `sync_tree` tables managed idempotently by `resume-sync::state` inside `gliide.sqlite`.
+- Tauri commands (`sync_status`, `sync_auth_pat`, `sync_device_start`, `sync_device_poll`, `sync_list_repos`, `sync_preview_repo`, `sync_create_repo`, `sync_restore_repo`, `sync_push`, `sync_now`, `sync_disconnect`) serialized via `app.sync_lane` without holding `app.store` across network awaits.
+- Shared 2C-2 Split Connect UI (`SyncRestore.svelte`) used in both `/welcome` (Experience step) and `Settings -> Sync` (`Sync.svelte`), plus full two-way **Sync now**, **Push backup**, conflict resolution (`This device` / `GitHub` / `Keep both`), and **Disconnect** / **Sign out**.
 
 ### Rollout Phases
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | **S1: Projection + Local Snapshot** | `resume-sync` format/import/validation + `sync_state` schema; unit tests proving lossless round-trip of a populated `Store` (all synced tables) | `export -> fresh Store -> import -> export` is byte-identical |
-| **S2: Backup & Restore** | GitHub API client (`Remote`), `private == true` guardrail, Device Flow + PAT in Keychain, create/link repo, push & fresh-machine restore | Full backup from Mac A -> clean restore onto Mac B (or Windows) works end-to-end |
+| **S2: Backup & Restore** | GitHub API client (`Remote`), `private == true` guardrail, Device Flow + PAT in Keychain, create/link repo, push & fresh-machine restore (Settings -> Sync and `/welcome` Experience step) | Full backup from Mac A -> clean restore onto Mac B (or Windows) during `/welcome` or Settings works end-to-end |
 | **S3: Two-Way Sync & Human Edits** | Three-way merge, structural `Bank` merge, deletions, debounced auto-push, launch/focus pull, conflict UI, human-edit validation errors | Concurrent edits across two machines + direct GitHub web edit merge cleanly or surface exact conflict/validation UI |

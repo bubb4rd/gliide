@@ -31,6 +31,7 @@ pub mod settings;
 pub mod speech;
 pub mod state;
 pub mod stories;
+pub mod sync;
 pub mod update;
 pub mod usage;
 pub mod whats_new;
@@ -227,6 +228,18 @@ pub fn run() {
             commands::benchmark_start,
             commands::benchmark_resume,
             commands::benchmark_stop,
+            commands::sync_status,
+            commands::sync_auth_pat,
+            commands::sync_device_start,
+            commands::sync_device_poll,
+            commands::sync_list_repos,
+            commands::sync_preview_repo,
+            commands::sync_create_repo,
+            commands::sync_restore_repo,
+            commands::sync_push,
+            commands::sync_connect_and_push,
+            commands::sync_now,
+            commands::sync_disconnect,
         ])
         .run(tauri::generate_context!())
         .expect("error while running gliide");

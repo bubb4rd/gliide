@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use resume_store::Store;
 
-use crate::format::{self, ImportMode, ImportReport, content_hash};
+use crate::format::{self, BackupManifest, ImportMode, ImportReport, ImportSelection, content_hash};
 use crate::merge::{self, Conflict, ConflictChoice};
 use crate::remote::{HeadCheck, Remote, RepoInfo, RepoRef, TreeUpdate};
 use crate::state::{
@@ -31,6 +31,16 @@ pub struct RepoProbe {
     pub branch: String,
     pub kind: RepoKind,
     pub head_sha: Option<String>,
+}
+
+/// Live preview of a candidate private repository for the Split Connect manifest pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPreview {
+    pub probe: RepoProbe,
+    pub commit_message: Option<String>,
+    pub commit_at: Option<String>,
+    pub manifest: Option<BackupManifest>,
+    pub validation_error: Option<String>,
 }
 
 /// Result of creating and bootstrapping a brand-new private repository.
@@ -158,6 +168,73 @@ pub async fn inspect_repo<R: Remote>(
         kind,
         head_sha,
     })
+}
+
+/// Inspects a private repository and reads a validated summary of its gliide backup (if any) without writing to SQLite.
+pub async fn preview_repo<R: Remote>(
+    remote: &R,
+    owner: &str,
+    name: &str,
+    branch_override: Option<&str>,
+) -> Result<RepoPreview, SyncError> {
+    let probe = inspect_repo(remote, owner, name, branch_override).await?;
+    let Some(commit_sha) = probe.head_sha.clone() else {
+        return Ok(RepoPreview {
+            probe,
+            commit_message: None,
+            commit_at: None,
+            manifest: None,
+            validation_error: None,
+        });
+    };
+    let repo = RepoRef {
+        owner: probe.info.owner.clone(),
+        name: probe.info.name.clone(),
+        branch: probe.branch.clone(),
+    };
+    let meta = remote.commit_meta(&repo, &commit_sha).await.ok();
+    let commit_message = meta
+        .as_ref()
+        .map(|m| m.message.clone())
+        .filter(|m| !m.is_empty());
+    let commit_at = meta.and_then(|m| m.committed_at);
+
+    if probe.kind != RepoKind::GliideRepo {
+        return Ok(RepoPreview {
+            probe,
+            commit_message,
+            commit_at,
+            manifest: None,
+            validation_error: None,
+        });
+    }
+
+    let remote_tree = remote.get_tree(&repo, &commit_sha).await?;
+    let mut incoming = RepoSnapshot::new();
+    for (path, blob_sha) in &remote_tree.entries {
+        if !is_synced_path(path) {
+            continue;
+        }
+        let bytes = remote.get_blob(&repo, blob_sha).await?;
+        incoming.insert(path.clone(), bytes);
+    }
+
+    match format::validate_snapshot(&incoming) {
+        Ok(parsed) => Ok(RepoPreview {
+            probe,
+            commit_message,
+            commit_at,
+            manifest: Some(parsed.manifest_summary()),
+            validation_error: None,
+        }),
+        Err(err) => Ok(RepoPreview {
+            probe,
+            commit_message,
+            commit_at,
+            manifest: None,
+            validation_error: Some(err.to_string()),
+        }),
+    }
 }
 
 /// Creates a new private repository named `name`, links `store` to it, and pushes the initial backup snapshot.
@@ -364,17 +441,31 @@ pub async fn pull_restore<R: Remote>(
     remote: &R,
     mode: ImportMode,
 ) -> Result<PullOutcome, SyncError> {
+    pull_restore_selected(store, remote, mode, ImportSelection::all()).await
+}
+
+/// Pulls the linked private repository's latest commit and imports only the categories chosen in `selection`.
+///
+/// When `selection` is partial (`!selection.is_all()`), bypasses ETag short-circuits so the user can restore
+/// additional categories cleanly, and keeps `dirty = true` without overwriting `sync_tree` with unselected paths.
+pub async fn pull_restore_selected<R: Remote>(
+    store: &Store,
+    remote: &R,
+    mode: ImportMode,
+    selection: ImportSelection,
+) -> Result<PullOutcome, SyncError> {
     let mut state = load_sync_state(store.conn())?.ok_or(SyncError::NotConnected)?;
     ensure_private(remote, &state.repo_owner, &state.repo_name).await?;
 
     let repo = repo_ref(&state);
-    let (commit_sha, next_etag) = match remote.check_head(&repo, state.etag.as_deref()).await? {
+    let etag = selection.is_all().then_some(state.etag.as_deref()).flatten();
+    let (commit_sha, next_etag) = match remote.check_head(&repo, etag).await? {
         HeadCheck::NotModified => return Ok(PullOutcome::UpToDate),
         HeadCheck::EmptyRepo => return Ok(PullOutcome::EmptyRemote),
         HeadCheck::Head { commit_sha, etag } => (commit_sha, etag),
     };
 
-    if state.remote_head_sha.as_deref() == Some(commit_sha.as_str()) {
+    if selection.is_all() && state.remote_head_sha.as_deref() == Some(commit_sha.as_str()) {
         if next_etag.is_some() && state.etag != next_etag {
             state.etag = next_etag;
             save_sync_state(store.conn(), &state)?;
@@ -426,15 +517,20 @@ pub async fn pull_restore<R: Remote>(
         incoming.insert(path.clone(), bytes);
     }
 
-    let report = format::import(store, &incoming, mode)?;
+    let report = format::import_selected(store, &incoming, mode, selection)?;
 
     state.remote_head_sha = Some(commit_sha.clone());
     state.remote_tree_sha = Some(remote_tree.tree_sha);
     state.etag = next_etag;
     state.last_synced_at = Some(now_rfc3339());
-    state.dirty = false;
-    save_sync_state(store.conn(), &state)?;
-    replace_sync_tree(store.conn(), &next_tree)?;
+    if selection.is_all() {
+        state.dirty = false;
+        save_sync_state(store.conn(), &state)?;
+        replace_sync_tree(store.conn(), &next_tree)?;
+    } else {
+        state.dirty = true;
+        save_sync_state(store.conn(), &state)?;
+    }
 
     Ok(PullOutcome::Applied {
         commit_sha,

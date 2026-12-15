@@ -16,12 +16,14 @@ use crate::dto::{
     LogoRow, LogoSource, MasterEdit, MasterExported, MasterPreview, Nudge, Place,
     PracticeTurn, PrepView, Progress, ReviewView, Rewritten, Round, RoundDraft, RoundsView,
     RouteLatency, SalaryRange, SearchCursor, SearchResults, SentView, Settings, StatusSet,
-    StoriesView, StoryDraft, StoryView, UpdateStatus, UsageView,
+    StoriesView, StoryDraft, StoryView, SyncAccountView, SyncActionResult, SyncConflictChoice,
+    SyncDevicePoll, SyncDeviceStart, SyncImportSelection, SyncNowResult, SyncRepoPreview,
+    SyncRestoreMode, SyncRestoreResult, SyncStatusView, UpdateStatus, UsageView,
 };
 use crate::state::{App, blocking};
 use crate::{
     benchmark, cover, debrief, dig, entry, export, feed, folder as files, home_chat, import, jobs,
-    library as lib, live, logo, place, prep, review, rounds, settings, stories, update, usage,
+    library as lib, live, logo, place, prep, review, rounds, settings, stories, sync, update, usage,
 };
 
 type Res<T> = Result<T, AppError>;
@@ -969,4 +971,93 @@ pub async fn benchmark_resume(app: St<'_>) -> Res<BenchRunStatus> {
 #[tauri::command]
 pub async fn benchmark_stop(app: St<'_>) -> Res<()> {
     blocking(&app, benchmark::stop).await
+}
+
+// ── GitHub private-repo sync ──
+
+#[tauri::command]
+pub async fn sync_status(app: St<'_>) -> Res<SyncStatusView> {
+    blocking(&app, sync::status).await
+}
+
+#[tauri::command]
+pub async fn sync_auth_pat(app: St<'_>, token: String) -> Res<SyncAccountView> {
+    sync::auth_pat(&app, token).await
+}
+
+#[tauri::command]
+pub async fn sync_device_start() -> Res<SyncDeviceStart> {
+    sync::device_start().await
+}
+
+#[tauri::command]
+pub async fn sync_device_poll(
+    app: St<'_>,
+    device_code: String,
+    interval: u32,
+) -> Res<SyncDevicePoll> {
+    sync::device_poll(&app, device_code, interval).await
+}
+
+#[tauri::command]
+pub async fn sync_list_repos(app: St<'_>) -> Res<SyncAccountView> {
+    sync::list_repos(&app).await
+}
+
+#[tauri::command]
+pub async fn sync_preview_repo(
+    owner: String,
+    name: String,
+    branch: Option<String>,
+) -> Res<SyncRepoPreview> {
+    sync::preview(owner, name, branch).await
+}
+
+#[tauri::command]
+pub async fn sync_create_repo(
+    app: St<'_>,
+    name: String,
+    description: Option<String>,
+) -> Res<SyncActionResult> {
+    sync::create_repo(&app, name, description).await
+}
+
+#[tauri::command]
+pub async fn sync_restore_repo(
+    app: St<'_>,
+    owner: String,
+    name: String,
+    branch: Option<String>,
+    mode: SyncRestoreMode,
+    selection: SyncImportSelection,
+) -> Res<SyncRestoreResult> {
+    sync::restore_repo(&app, owner, name, branch, mode, selection).await
+}
+
+#[tauri::command]
+pub async fn sync_push(app: St<'_>, message: Option<String>) -> Res<SyncActionResult> {
+    sync::push(&app, message).await
+}
+
+#[tauri::command]
+pub async fn sync_connect_and_push(
+    app: St<'_>,
+    owner: String,
+    name: String,
+    branch: Option<String>,
+) -> Res<SyncActionResult> {
+    sync::connect_and_push(&app, owner, name, branch).await
+}
+
+#[tauri::command]
+pub async fn sync_now(
+    app: St<'_>,
+    resolutions: HashMap<String, SyncConflictChoice>,
+) -> Res<SyncNowResult> {
+    sync::sync_now(&app, resolutions).await
+}
+
+#[tauri::command]
+pub async fn sync_disconnect(app: St<'_>, forget_token: bool) -> Res<SyncStatusView> {
+    blocking(&app, move |app| sync::disconnect(app, forget_token)).await
 }

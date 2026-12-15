@@ -16,6 +16,21 @@ pub struct RepoRef {
     pub branch: String,
 }
 
+/// Authenticated GitHub user profile (`GET /user`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubUser {
+    pub login: String,
+    pub name: Option<String>,
+}
+
+/// Summary metadata for one Git commit (`GET /repos/{owner}/{repo}/git/commits/{sha}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitMeta {
+    pub sha: String,
+    pub message: String,
+    pub committed_at: Option<String>,
+}
+
 /// Metadata about a remote repository, including its privacy flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoInfo {
@@ -127,4 +142,20 @@ pub trait Remote: Send + Sync {
         bytes: &[u8],
         message: &str,
     ) -> impl Future<Output = Result<String, SyncError>> + Send;
+
+    /// Returns commit metadata (subject line and commit timestamp) for `commit_sha`.
+    fn commit_meta(
+        &self,
+        _repo: &RepoRef,
+        commit_sha: &str,
+    ) -> impl Future<Output = Result<CommitMeta, SyncError>> + Send {
+        let sha = commit_sha.to_owned();
+        async move {
+            Ok(CommitMeta {
+                sha,
+                message: String::new(),
+                committed_at: None,
+            })
+        }
+    }
 }

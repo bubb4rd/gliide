@@ -15,22 +15,23 @@ pub mod state;
 use std::collections::BTreeMap;
 
 pub use engine::{
-    ConnectResult, PullOutcome, PushOutcome, RepoKind, RepoProbe, SyncOutcome,
-    connect_existing_repo, connect_new_repo, ensure_private, inspect_repo, pull_restore,
-    push_backup, sync_now,
+    ConnectResult, PullOutcome, PushOutcome, RepoKind, RepoPreview, RepoProbe, SyncOutcome,
+    connect_existing_repo, connect_new_repo, ensure_private, inspect_repo, preview_repo,
+    pull_restore, pull_restore_selected, push_backup, sync_now,
 };
 pub use format::{
-    FORMAT_VERSION, ImportMode, ImportReport, Manifest, ParsedSnapshot, PortableSettings,
-    content_hash, export, import, to_canonical_json, validate_snapshot,
+    BackupManifest, FORMAT_VERSION, ImportMode, ImportReport, ImportSelection, Manifest,
+    ParsedSnapshot, PortableSettings, content_hash, export, import, import_selected,
+    to_canonical_json, validate_snapshot,
 };
 pub use github::{
     DeviceCode, DevicePoll, GitHubClient, poll_device_flow_once, start_device_flow,
 };
 pub use merge::{Conflict, ConflictChoice, MergeResult, apply_resolutions, three_way_merge};
-pub use remote::{HeadCheck, Remote, RemoteTree, RepoInfo, RepoRef, TreeUpdate};
+pub use remote::{CommitMeta, GitHubUser, HeadCheck, Remote, RemoteTree, RepoInfo, RepoRef, TreeUpdate};
 pub use state::{
-    SyncState, TreeEntry, ensure_sync_tables, load_sync_state, load_sync_tree, mark_dirty,
-    replace_sync_tree, save_sync_state,
+    SyncState, TreeEntry, clear_sync_state, ensure_sync_tables, load_sync_state, load_sync_tree,
+    mark_dirty, replace_sync_tree, save_sync_state,
 };
 
 /// A deterministic repository snapshot: POSIX-style relative paths (`bank.json`, `masters/swe.json`, …) to UTF-8 bytes.

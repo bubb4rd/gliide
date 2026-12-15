@@ -51,6 +51,56 @@ pub enum ImportMode {
     Replace,
 }
 
+/// Which categories of a remote snapshot to bring onto this device during selective restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSelection {
+    /// Experience bank, master resumes, interview stories, dig answers, and standalone story practice.
+    pub experience: bool,
+    /// Applications, status history, rounds, debriefs, live runs, round practice, saved postings, and analyses.
+    pub applications: bool,
+    /// Portable preferences (theme, backdrop, routes, suggestions mode, feed filters, and watchlist).
+    pub preferences: bool,
+}
+
+impl ImportSelection {
+    pub const fn all() -> Self {
+        Self {
+            experience: true,
+            applications: true,
+            preferences: true,
+        }
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.experience && self.applications && self.preferences
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        !self.experience && !self.applications && !self.preferences
+    }
+}
+
+impl Default for ImportSelection {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// Human-friendly preview of a validated remote backup snapshot (for the Split Connect manifest pane).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub has_bank: bool,
+    pub owner_name: Option<String>,
+    pub entries: usize,
+    pub bullets: usize,
+    pub master_titles: Vec<String>,
+    pub stories: usize,
+    pub applications: usize,
+    pub rounds: usize,
+    pub debriefs: usize,
+    pub has_preferences: bool,
+}
+
 /// Summary of records imported into a [`Store`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
@@ -289,6 +339,59 @@ pub struct ParsedSnapshot {
     standalone_practice: BTreeMap<String, PracticeBundle>,
     dig_answers: BTreeMap<String, DigAnswersBundle>,
     pub settings: Option<PortableSettings>,
+}
+
+impl ParsedSnapshot {
+    /// Summarizes the validated snapshot for preview before hydrating a device.
+    pub fn manifest_summary(&self) -> BackupManifest {
+        let (has_bank, owner_name, entries, bullets) = match &self.bank {
+            Some(bank) => {
+                let entries = bank.sections.iter().map(|s| s.entries.len()).sum();
+                let bullets = bank
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries)
+                    .map(|e| e.bullets.len())
+                    .sum();
+                let name = bank.name.trim();
+                (
+                    true,
+                    (!name.is_empty()).then(|| name.to_owned()),
+                    entries,
+                    bullets,
+                )
+            }
+            None => (false, None, 0, 0),
+        };
+        let master_titles = self
+            .masters
+            .values()
+            .map(|m| m.title.clone())
+            .collect();
+        let rounds: usize = self.applications.values().map(|a| a.rounds.len()).sum();
+        let debriefs: usize = self
+            .applications
+            .values()
+            .flat_map(|a| &a.rounds)
+            .filter(|r| r.debrief.is_some())
+            .count();
+        let has_preferences = self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.settings.is_some() || s.feed.is_some());
+        BackupManifest {
+            has_bank,
+            owner_name,
+            entries,
+            bullets,
+            master_titles,
+            stories: self.stories.len(),
+            applications: self.applications.len(),
+            rounds,
+            debriefs,
+            has_preferences,
+        }
+    }
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -656,7 +759,20 @@ pub fn import(
     snapshot: &RepoSnapshot,
     mode: ImportMode,
 ) -> Result<ImportReport, SyncError> {
+    import_selected(store, snapshot, mode, ImportSelection::all())
+}
+
+/// Validates `snapshot` and imports only the categories enabled in `selection` in a single SQLite transaction.
+pub fn import_selected(
+    store: &Store,
+    snapshot: &RepoSnapshot,
+    mode: ImportMode,
+    selection: ImportSelection,
+) -> Result<ImportReport, SyncError> {
     let parsed = validate_snapshot(snapshot)?;
+    if selection.is_empty() {
+        return Ok(ImportReport::default());
+    }
     let conn = store.conn();
     let now = now_rfc3339();
     let tx = conn.unchecked_transaction()?;
@@ -665,106 +781,135 @@ pub fn import(
     let local_app_paths = read_local_app_paths(&tx)?;
 
     if mode == ImportMode::Replace {
-        clear_synced_tables(&tx)?;
+        if selection.experience && selection.applications {
+            clear_synced_tables(&tx)?;
+        } else {
+            if selection.applications {
+                clear_application_tables(&tx)?;
+            }
+            if selection.experience {
+                clear_experience_tables(&tx)?;
+            }
+        }
     }
 
     let mut report = ImportReport::default();
 
-    // 1. Historical bank revisions (non-current).
-    for (hash, bank) in &parsed.bank_revs {
-        insert_bank_rev(&tx, hash, bank, false, &now)?;
-        report.historical_revisions += 1;
-    }
-
-    // 2. Current bank.
-    if let Some(bank) = &parsed.bank {
-        let hash = Rev::of(bank)?.0;
-        insert_bank_rev(&tx, &hash, bank, true, &now)?;
-        report.has_bank = true;
-    }
-
-    // 3. Current masters.
-    for master in parsed.masters.values() {
-        let hash = Rev::of(master)?.0;
-        upsert_master(&tx, master, &hash, &now)?;
-        report.masters += 1;
-    }
-
-    // 4. Historical master revisions.
-    for ((master_id, hash), master) in &parsed.master_revs {
-        // Ensure a master row exists so the FK `master_revs.master_id -> masters.id` holds even if the current
-        // master was omitted or renamed.
-        let exists: bool = tx
-            .query_row(
-                "SELECT 1 FROM masters WHERE id = ?1",
-                params![master_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !exists {
-            upsert_master(&tx, master, hash, &now)?;
+    if selection.experience {
+        // 1. Historical bank revisions (non-current).
+        for (hash, bank) in &parsed.bank_revs {
+            insert_bank_rev(&tx, hash, bank, false, &now)?;
+            report.historical_revisions += 1;
         }
-        insert_master_rev(&tx, master_id, hash, master, &now)?;
-        report.historical_revisions += 1;
-    }
 
-    // 5. Postings.
-    for p in parsed.postings.values() {
-        upsert_posting(&tx, p)?;
-        report.postings += 1;
-    }
+        // 2. Current bank.
+        if let Some(bank) = &parsed.bank {
+            let hash = Rev::of(bank)?.0;
+            insert_bank_rev(&tx, &hash, bank, true, &now)?;
+            report.has_bank = true;
+        }
 
-    // 6. Analyses + draft_events + covers.
-    for a in parsed.analyses.values() {
-        upsert_analysis(&tx, a)?;
-        report.analyses += 1;
-    }
+        // 3. Current masters.
+        for master in parsed.masters.values() {
+            let hash = Rev::of(master)?.0;
+            upsert_master(&tx, master, &hash, &now)?;
+            report.masters += 1;
+        }
 
-    // 7. Applications + status_changes + rounds + debriefs + live_runs/turns + round practice.
-    for app in parsed.applications.values() {
-        let local_paths = local_app_paths.get(&app.id);
-        upsert_application(&tx, app, local_paths)?;
-        report.applications += 1;
-        report.rounds += app.rounds.len();
-        for r in &app.rounds {
-            if r.debrief.is_some() {
-                report.debriefs += 1;
+        // 4. Historical master revisions.
+        for ((master_id, hash), master) in &parsed.master_revs {
+            // Ensure a master row exists so the FK `master_revs.master_id -> masters.id` holds even if the current
+            // master was omitted or renamed.
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM masters WHERE id = ?1",
+                    params![master_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                upsert_master(&tx, master, hash, &now)?;
             }
-            report.practice += r.practice.len();
+            insert_master_rev(&tx, master_id, hash, master, &now)?;
+            report.historical_revisions += 1;
         }
     }
 
-    // 8. Standalone story practice (`round_id IS NULL`).
-    for p in parsed.standalone_practice.values() {
-        upsert_practice(&tx, p)?;
-        report.practice += 1;
+    if selection.applications {
+        // 5. Postings.
+        for p in parsed.postings.values() {
+            upsert_posting(&tx, p)?;
+            report.postings += 1;
+        }
+
+        // 6. Analyses + draft_events + covers (only when referenced bank_rev & master_rev exist in SQLite).
+        let mut imported_analyses: HashSet<String> = HashSet::new();
+        for a in parsed.analyses.values() {
+            if !analysis_revs_present(&tx, &a.bank_rev, &a.master_id, &a.master_rev)? {
+                continue;
+            }
+            upsert_analysis(&tx, a)?;
+            imported_analyses.insert(a.id.clone());
+            report.analyses += 1;
+        }
+
+        // 7. Applications + status_changes + rounds + debriefs + live_runs/turns + round practice.
+        for app in parsed.applications.values() {
+            let local_paths = local_app_paths.get(&app.id);
+            let mut app_to_save = app.clone();
+            if let Some(aid) = &app_to_save.analysis_id
+                && !imported_analyses.contains(aid)
+                && !analysis_exists(&tx, aid)?
+            {
+                app_to_save.analysis_id = None;
+            }
+            upsert_application(&tx, &app_to_save, local_paths)?;
+            report.applications += 1;
+            report.rounds += app_to_save.rounds.len();
+            for r in &app_to_save.rounds {
+                if r.debrief.is_some() {
+                    report.debriefs += 1;
+                }
+                report.practice += r.practice.len();
+            }
+        }
     }
 
-    // 9. Stories.
-    for story in parsed.stories.values() {
-        let json = serde_json::to_string(story)?;
-        tx.execute(
-            "INSERT INTO stories (id, json, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
-            params![story.id, json, story.updated_at],
-        )?;
-        report.stories += 1;
-    }
+    if selection.experience {
+        // 8. Standalone story practice (`round_id IS NULL`).
+        for p in parsed.standalone_practice.values() {
+            upsert_practice(&tx, p)?;
+            report.practice += 1;
+        }
 
-    // 10. Dig answers.
-    for dig in parsed.dig_answers.values() {
-        let json = serde_json::to_string(&dig.answers)?;
-        tx.execute(
-            "INSERT INTO dig_answers (id, entry, json, at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET entry = excluded.entry, json = excluded.json, at = excluded.at",
-            params![dig.id, dig.entry, json, dig.at],
-        )?;
-        report.dig_answers += 1;
+        // 9. Stories.
+        for story in parsed.stories.values() {
+            let json = serde_json::to_string(story)?;
+            tx.execute(
+                "INSERT INTO stories (id, json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+                params![story.id, json, story.updated_at],
+            )?;
+            report.stories += 1;
+        }
+
+        // 10. Dig answers.
+        for dig in parsed.dig_answers.values() {
+            let json = serde_json::to_string(&dig.answers)?;
+            tx.execute(
+                "INSERT INTO dig_answers (id, entry, json, at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET entry = excluded.entry, json = excluded.json, at = excluded.at",
+                params![dig.id, dig.entry, json, dig.at],
+            )?;
+            report.dig_answers += 1;
+        }
     }
 
     // 11. Portable settings merged onto any existing local settings so local paths/tokens stay untouched.
-    if let Some(portable) = &parsed.settings {
+    if selection.preferences
+        && let Some(portable) = &parsed.settings
+    {
         import_portable_settings(&tx, portable, &now)?;
     }
 
@@ -1598,6 +1743,83 @@ fn clear_synced_tables(conn: &Connection) -> Result<(), SyncError> {
     conn.execute("DELETE FROM masters", [])?;
     conn.execute("DELETE FROM bank_revs", [])?;
     Ok(())
+}
+
+fn clear_application_tables(conn: &Connection) -> Result<(), SyncError> {
+    conn.execute("UPDATE feed SET posting_id = NULL WHERE posting_id IS NOT NULL", [])?;
+    conn.execute("DELETE FROM practice WHERE round_id IS NOT NULL", [])?;
+    conn.execute("DELETE FROM live_turns", [])?;
+    conn.execute("DELETE FROM live_runs", [])?;
+    conn.execute("DELETE FROM debriefs", [])?;
+    conn.execute("DELETE FROM rounds", [])?;
+    conn.execute("DELETE FROM status_changes", [])?;
+    conn.execute("DELETE FROM applications", [])?;
+    conn.execute("DELETE FROM covers", [])?;
+    conn.execute("DELETE FROM draft_events", [])?;
+    conn.execute("DELETE FROM analyses", [])?;
+    conn.execute("DELETE FROM postings", [])?;
+    Ok(())
+}
+
+fn clear_experience_tables(conn: &Connection) -> Result<(), SyncError> {
+    conn.execute("DELETE FROM practice WHERE round_id IS NULL", [])?;
+    conn.execute("DELETE FROM stories", [])?;
+    conn.execute("DELETE FROM dig_answers", [])?;
+    // Only remove revisions/masters not referenced by remaining local analyses.
+    conn.execute(
+        "DELETE FROM master_revs
+         WHERE NOT EXISTS (
+           SELECT 1 FROM analyses a WHERE a.master_id = master_revs.master_id AND a.master_rev = master_revs.hash
+         )",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM masters
+         WHERE NOT EXISTS (
+           SELECT 1 FROM master_revs r WHERE r.master_id = masters.id
+         )",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM bank_revs
+         WHERE NOT EXISTS (
+           SELECT 1 FROM analyses a WHERE a.bank_rev = bank_revs.hash
+         )",
+        [],
+    )?;
+    conn.execute("UPDATE bank_revs SET current = 0 WHERE current = 1", [])?;
+    Ok(())
+}
+
+fn analysis_revs_present(
+    conn: &Connection,
+    bank_rev: &str,
+    master_id: &str,
+    master_rev: &str,
+) -> Result<bool, SyncError> {
+    let has_bank = conn
+        .query_row("SELECT 1 FROM bank_revs WHERE hash = ?1", params![bank_rev], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !has_bank {
+        return Ok(false);
+    }
+    let has_master = conn
+        .query_row(
+            "SELECT 1 FROM master_revs WHERE master_id = ?1 AND hash = ?2",
+            params![master_id, master_rev],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(has_master)
+}
+
+fn analysis_exists(conn: &Connection, analysis_id: &str) -> Result<bool, SyncError> {
+    Ok(conn
+        .query_row("SELECT 1 FROM analyses WHERE id = ?1", params![analysis_id], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 fn insert_bank_rev(

@@ -5,6 +5,7 @@ use resume_llm::{AgentKind, LlmError};
 use resume_pipeline::PipelineError;
 use resume_render::RenderError;
 use resume_store::StoreError;
+use resume_sync::SyncError;
 use resume_tailor::TailorError;
 
 pub use crate::dto::AppError;
@@ -148,6 +149,39 @@ impl From<resume_core::ResolveError> for AppError {
 impl From<serde_json::Error> for AppError {
     fn from(e: serde_json::Error) -> Self {
         Self::other(format!("Unexpected data ({e})"))
+    }
+}
+
+impl From<SyncError> for AppError {
+    fn from(e: SyncError) -> Self {
+        let message = match &e {
+            SyncError::PublicRepo { owner, name } => format!(
+                "{owner}/{name} is a public repository. gliide only connects to private repositories so your resume and interview notes stay private."
+            ),
+            SyncError::Unauthorized => {
+                "GitHub rejected the token or it lacks repository Contents permission. Sign in again or use a Fine-Grained PAT with Contents (Read & write) and Metadata (Read-only)."
+                    .to_owned()
+            }
+            SyncError::NotFound(what) => format!("GitHub couldn't find {what}."),
+            SyncError::NotConnected => "GitHub sync isn't connected yet.".to_owned(),
+            SyncError::FastForwardRejected => {
+                "GitHub has newer commits. Run Sync now to merge them before pushing.".to_owned()
+            }
+            SyncError::RateLimited { retry_after_secs } => match retry_after_secs {
+                Some(s) => format!("GitHub rate limit reached. Try again in {s} seconds."),
+                None => "GitHub rate limit reached. Try again in a minute.".to_owned(),
+            },
+            SyncError::AuthExpired => "GitHub sign-in code expired. Start sign-in again.".to_owned(),
+            SyncError::AuthDenied => "GitHub sign-in was cancelled.".to_owned(),
+            SyncError::Validation { path, message } => format!("{path}: {message}"),
+            SyncError::UnsupportedFormat { found, supported } => format!(
+                "This backup uses format {found}, which is newer than this gliide supports (up to {supported}). Update gliide first."
+            ),
+            SyncError::Http(detail) => format!("Couldn't reach GitHub ({detail})."),
+            SyncError::Remote(detail) => format!("GitHub returned an error: {detail}."),
+            SyncError::Store(_) | SyncError::Sqlite(_) | SyncError::Json(_) => e.to_string(),
+        };
+        Self::other(message)
     }
 }
 

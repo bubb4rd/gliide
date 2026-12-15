@@ -80,6 +80,17 @@ import type { StatusSet } from "./bindings/StatusSet";
 import type { StoriesView } from "./bindings/StoriesView";
 import type { StoryDraft } from "./bindings/StoryDraft";
 import type { StoryView } from "./bindings/StoryView";
+import type { SyncAccountView } from "./bindings/SyncAccountView";
+import type { SyncActionResult } from "./bindings/SyncActionResult";
+import type { SyncConflictChoice } from "./bindings/SyncConflictChoice";
+import type { SyncDevicePoll } from "./bindings/SyncDevicePoll";
+import type { SyncDeviceStart } from "./bindings/SyncDeviceStart";
+import type { SyncImportSelection } from "./bindings/SyncImportSelection";
+import type { SyncNowResult } from "./bindings/SyncNowResult";
+import type { SyncRepoPreview } from "./bindings/SyncRepoPreview";
+import type { SyncRestoreMode } from "./bindings/SyncRestoreMode";
+import type { SyncRestoreResult } from "./bindings/SyncRestoreResult";
+import type { SyncStatusView } from "./bindings/SyncStatusView";
 import type { UpdateStatus } from "./bindings/UpdateStatus";
 import type { UsageView } from "./bindings/UsageView";
 import type { WhatsNew } from "./bindings/WhatsNew";
@@ -263,6 +274,24 @@ export type * from "./bindings/StorySource";
 export type * from "./bindings/StoryTheme";
 export type * from "./bindings/StoryUse";
 export type * from "./bindings/StoryView";
+export type * from "./bindings/SyncAccountView";
+export type * from "./bindings/SyncActionResult";
+export type * from "./bindings/SyncBackupManifest";
+export type * from "./bindings/SyncConflictChoice";
+export type * from "./bindings/SyncConflictView";
+export type * from "./bindings/SyncDevicePoll";
+export type * from "./bindings/SyncDevicePollState";
+export type * from "./bindings/SyncDeviceStart";
+export type * from "./bindings/SyncImportReport";
+export type * from "./bindings/SyncImportSelection";
+export type * from "./bindings/SyncNowOutcome";
+export type * from "./bindings/SyncNowResult";
+export type * from "./bindings/SyncRepoKind";
+export type * from "./bindings/SyncRepoOption";
+export type * from "./bindings/SyncRepoPreview";
+export type * from "./bindings/SyncRestoreMode";
+export type * from "./bindings/SyncRestoreResult";
+export type * from "./bindings/SyncStatusView";
 export type * from "./bindings/Target";
 export type * from "./bindings/TemplateRow";
 export type * from "./bindings/Theme";
@@ -653,6 +682,31 @@ export const setLogo = (company: string, source: LogoSource) => invoke<LogoRow>(
 export const removeLogo = (company: string) => invoke<void>("remove_logo", { company });
 /** The URL a logo shows from; a new logo gets a new one. */
 export const logoUrl = (logo: LogoRow) => `${convertFileSrc(logo.key, "logo")}?v=${encodeURIComponent(logo.version)}`;
+
+// ── GitHub private-repo sync ──
+export const syncStatus = () => invoke<SyncStatusView>("sync_status");
+export const syncAuthPat = (token: string) => invoke<SyncAccountView>("sync_auth_pat", { token });
+export const syncDeviceStart = () => invoke<SyncDeviceStart>("sync_device_start");
+export const syncDevicePoll = (deviceCode: string, interval: number) =>
+  invoke<SyncDevicePoll>("sync_device_poll", { deviceCode, interval });
+export const syncListRepos = () => invoke<SyncAccountView>("sync_list_repos");
+export const syncPreviewRepo = (owner: string, name: string, branch: string | null = null) =>
+  invoke<SyncRepoPreview>("sync_preview_repo", { owner, name, branch });
+export const syncCreateRepo = (name: string, description: string | null = null) =>
+  invoke<SyncActionResult>("sync_create_repo", { name, description });
+export const syncRestoreRepo = (
+  owner: string,
+  name: string,
+  branch: string | null,
+  mode: SyncRestoreMode,
+  selection: SyncImportSelection,
+) => invoke<SyncRestoreResult>("sync_restore_repo", { owner, name, branch, mode, selection });
+export const syncPush = (message: string | null = null) => invoke<SyncActionResult>("sync_push", { message });
+export const syncConnectAndPush = (owner: string, name: string, branch: string | null = null) =>
+  invoke<SyncActionResult>("sync_connect_and_push", { owner, name, branch });
+export const syncNow = (resolutions: Record<string, SyncConflictChoice> = {}) =>
+  invoke<SyncNowResult>("sync_now", { resolutions });
+export const syncDisconnect = (forgetToken = false) => invoke<SyncStatusView>("sync_disconnect", { forgetToken });
 
 // ── Events ──
 /** Event `progress`: the model calls running (as `running`), whenever one starts or ends. */

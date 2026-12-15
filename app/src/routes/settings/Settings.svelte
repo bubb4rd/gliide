@@ -32,6 +32,7 @@
   import Info from "@lucide/svelte/icons/info";
   import Palette from "@lucide/svelte/icons/palette";
   import RadioTower from "@lucide/svelte/icons/radio-tower";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Rss from "@lucide/svelte/icons/rss";
   import X from "@lucide/svelte/icons/x";
   import {
@@ -75,6 +76,7 @@
   import Activity from "./Activity.svelte";
   import Agents from "./Agents.svelte";
   import Benchmark from "./Benchmark.svelte";
+  import Sync from "./Sync.svelte";
   import Usage from "./Usage.svelte";
 
   const THEMES: { value: Theme; label: string }[] = [
@@ -131,6 +133,12 @@
       label: "Sources",
       icon: RadioTower,
       terms: "feed linkedin watchlist careers boards greenhouse lever ashby workday fantastic.jobs apify token",
+    },
+    {
+      id: "sync",
+      label: "Sync",
+      icon: RefreshCw,
+      terms: "github private repo repository backup restore sync token keychain credentials push pull merge disconnect",
     },
     ...(isMac
       ? [
@@ -848,6 +856,12 @@
             {/if}
           {/key}
         {/if}
+      {:else if pane === "sync"}
+        <p class="lede">
+          Back up and sync your experience bank, masters, stories, applications and portable preferences through your own
+          private GitHub repository.
+        </p>
+        <Sync />
       {:else if pane === "notifications"}
         {#if !isMac}
           <p class="lede">Round notifications aren’t available on {osLabel} yet. Up next still shows every round.</p>

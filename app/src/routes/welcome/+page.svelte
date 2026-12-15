@@ -1,8 +1,9 @@
 <!--
   /welcome: the first-run setup, in a window without a sidebar. Six steps under one progress bar (`Steps`, its names
   only in tooltips and to assistive tech), you first and then your tools: Welcome (what gliide does and its three
-  promises), Experience (drop or choose a resume; the import review comes back here; building one with your agent is
-  coming), What it says (what the feed looks for, worked out from the resume and changed in place, what only you can
+  promises), Experience (drop or choose a resume; the import review comes back here; or restore your experience bank,
+  masters, stories, applications and preferences from your private GitHub repository via the 2C-2 Split Connect flow;
+  building a resume with your agent is coming), What it says (what the feed looks for, worked out from the
   say, and whether it pulls), Agents (Claude Code, Codex and Antigravity as a choice of one, saved as the agent every
   role runs on, which Settings can split later; each found and signed in or not, checked again as you arrive and on R;
   the chosen one's problem and how to install it), Appearance (the theme, applied as you choose) and Ready (your
@@ -38,8 +39,10 @@
     type FeedSettingsDto,
     type FeedSettingsView,
     type Settings,
+    type SyncRestoreResult,
     type Theme,
   } from "$lib/api";
+  import SyncRestore from "$lib/SyncRestore.svelte";
   import { AGENT_LIST, type AgentInfo } from "$lib/agents";
   import { CATEGORY, COUNTRIES, EMPLOYMENT, SENIORITY, countryName } from "$lib/feed";
   import { RESUME_FORMATS, chooseResume, watchResumeDrop } from "$lib/import";
@@ -120,6 +123,7 @@
     forward = index > at;
     turned = true;
     editing = null;
+    restoreOpen = false;
     void goto(`/welcome?step=${STEPS[index].id}`, { replaceState: true, noScroll: true, keepFocus: true });
   }
 
@@ -152,10 +156,33 @@
   const importResume = () => chooseResume(app.settings?.exportDir, BACK);
   /** Files are dragged over the drop well. */
   let dropOver = $state(false);
+  /** Step 2 is showing the 2C-2 Split Connect GitHub restore flow. */
+  let restoreOpen = $state(false);
+  /** Shown on the restored bank card when the user just hydrated from GitHub. */
+  let restoredMeta = $state<{ repo: string; summary: string } | null>(null);
+
+  async function handleRestored(res: SyncRestoreResult) {
+    const repo =
+      res.status.repoOwner && res.status.repoName ? `${res.status.repoOwner}/${res.status.repoName}` : "GitHub";
+    const parts = [
+      res.report.masters > 0 ? plural(res.report.masters, "master", "masters") : "",
+      res.report.stories > 0 ? plural(res.report.stories, "story", "stories") : "",
+      res.report.applications > 0 ? plural(res.report.applications, "application", "applications") : "",
+    ].filter(Boolean);
+    restoredMeta = { repo, summary: parts.join(", ") };
+    restoreOpen = false;
+    await Promise.all([
+      app.loadSettings(),
+      app.refreshLibrary(),
+      app.refreshJobs(),
+      app.refreshApplications(),
+      feed.refresh(),
+    ]);
+  }
 
   // A resume dropped on the well opens its import review, while the step waits for one.
   $effect(() => {
-    if (step !== "resume" || bank) return;
+    if (step !== "resume" || bank || restoreOpen) return;
     return watchResumeDrop(BACK, (over) => (dropOver = over));
   });
 
@@ -332,12 +359,16 @@
     bindKeys({
       // A focused control keeps its own ⏎.
       Enter: (e) => {
+        if (step === "resume" && restoreOpen) return false;
         if (e.target instanceof Element && e.target.closest("button, a, input")) return false;
         next();
       },
-      "mod+[": () => go(at - 1),
+      "mod+[": () => {
+        if (step === "resume" && restoreOpen) restoreOpen = false;
+        else go(at - 1);
+      },
       i: () => {
-        if (step !== "resume") return false;
+        if (step !== "resume" || restoreOpen) return false;
         void importResume();
       },
       r: () => {
@@ -361,7 +392,7 @@
 </Toolbar>
 
 <div class="scroll" bind:this={scroller} onscroll={measure}>
-  <div class="column">
+  <div class={["column", step === "resume" && restoreOpen && "column--wide"]}>
     <Steps steps={NAMES} current={at} label="Setup" onselect={go} />
 
     <div class="stage">
@@ -388,55 +419,98 @@
               {/each}
             </ul>
           {:else if step === "resume"}
-            {@render intro(
-              "Bring in your resume",
-              "gliide reads it into your experience, so every edit it suggests comes from what you’ve done.",
-            )}
-            {#if bank}
-              <Card class="turn" style="--i: 2">
-                <div class="rows">
-                  <div class="row row--status">
-                    <span class="lead lead--gain"><Icon icon={Check} weight="medium" /></span>
-                    <span class="row__name">{bank.name || "Your experience bank"}</span>
-                    <span class="row__sub num">
-                      {plural(bank.entries, "entry", "entries")} and {plural(bank.bullets, "bullet", "bullets")}
-                      {#if masters.length}· {masters.map((m) => m.title).join(", ")}{/if}
-                    </span>
-                    <span class="row__end"><Button kbd="I" onclick={importResume}>Import another</Button></span>
-                  </div>
-                </div>
-              </Card>
+            {#if restoreOpen}
+              {@render intro(
+                "Restore from GitHub",
+                "Choose what to pull from your private repository onto this device. Your GitHub repo stays untouched.",
+              )}
+              <div class="turn" style:--i="2">
+                <SyncRestore
+                  mode="onboarding"
+                  hasLocalData={!!bank}
+                  onback={() => (restoreOpen = false)}
+                  onrestored={handleRestored}
+                />
+              </div>
             {:else}
-              <FileDrop
-                class="turn"
-                style="--i: 2"
-                data-resume-drop
-                icon={FileUp}
-                over={dropOver}
-                text={dropOver ? "Drop to import it" : "Drop your resume here"}
-                hint="{RESUME_FORMATS}. You check every line before it’s added."
-              >
-                <Button variant="primary" kbd="I" onclick={importResume}>Choose a file…</Button>
-              </FileDrop>
-              {#if agentMissing}
-                <div class="guard turn" style:--i="3">
-                  <p class="meta">Reading a resume takes an agent, and {chosen.name} isn’t ready yet.</p>
-                  <Button size="sm" onclick={() => go(indexOf("agent"))}>Set up an agent</Button>
-                </div>
-              {/if}
-              <section class="group turn" style:--i={agentMissing ? 4 : 3} aria-labelledby="build-label">
-                <h2 class="label" id="build-label">No resume yet?</h2>
-                <Card>
+              {@render intro(
+                "Bring in your resume",
+                "gliide reads it into your experience, so every edit it suggests comes from what you’ve done.",
+              )}
+              {#if bank}
+                <Card class="turn" style="--i: 2">
                   <div class="rows">
-                    <div class="row row--status row--later">
-                      <span class="lead"><Icon icon={MessagesSquare} weight="medium" /></span>
-                      <span class="row__name">Build one with your agent</span>
-                      <span class="row__sub">Chat with it: pick a format, or have it start from a master or a resume type.</span>
-                      <span class="row__end"><Badge>Coming soon</Badge></span>
+                    <div class="row row--status">
+                      <span class="lead lead--gain"><Icon icon={Check} weight="medium" /></span>
+                      <span class="row__name">{bank.name || "Your experience bank"}</span>
+                      <span class="row__sub num">
+                        {plural(bank.entries, "entry", "entries")} and {plural(bank.bullets, "bullet", "bullets")}
+                        {#if masters.length}· {masters.map((m) => m.title).join(", ")}{/if}
+                      </span>
+                      <span class="row__end"><Button kbd="I" onclick={importResume}>Import another</Button></span>
                     </div>
+                    {#if restoredMeta}
+                      <div class="sync-strip">
+                        <span class="sync-dot" aria-hidden="true"></span>
+                        <span class="sync-strip__text">
+                          Restored from {restoredMeta.repo}{#if restoredMeta.summary} · {restoredMeta.summary}{/if}
+                        </span>
+                      </div>
+                    {/if}
                   </div>
                 </Card>
-              </section>
+                {#if restoredMeta}
+                  <p class="note meta turn" style:--i="3">
+                    Your theme, feed filters and watchlist were restored too. Next, we’ll check your local agent on
+                    {deviceLabel}.
+                  </p>
+                {/if}
+              {:else}
+                <FileDrop
+                  class="turn"
+                  style="--i: 2"
+                  data-resume-drop
+                  icon={FileUp}
+                  over={dropOver}
+                  text={dropOver ? "Drop to import it" : "Drop your resume here"}
+                  hint="{RESUME_FORMATS}. You check every line before it’s added."
+                >
+                  <Button variant="primary" kbd="I" onclick={importResume}>Choose a file…</Button>
+                </FileDrop>
+                {#if agentMissing}
+                  <div class="guard turn" style:--i="3">
+                    <p class="meta">Reading a resume takes an agent, and {chosen.name} isn’t ready yet.</p>
+                    <Button size="sm" onclick={() => go(indexOf("agent"))}>Set up an agent</Button>
+                  </div>
+                {/if}
+                <section class="group turn" style:--i={agentMissing ? 4 : 3} aria-labelledby="other-ways-label">
+                  <h2 class="label" id="other-ways-label">Other ways to start</h2>
+                  <Card>
+                    <div class="rows">
+                      <div class="row row--status">
+                        <span class="lead lead--ink" aria-hidden="true">
+                          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                            <path
+                              d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
+                            />
+                          </svg>
+                        </span>
+                        <span class="row__name">Restore from GitHub</span>
+                        <span class="row__sub">Pull your experience bank, masters, stories and applications from your private repo.</span>
+                        <span class="row__end">
+                          <Button onclick={() => (restoreOpen = true)}>Connect…</Button>
+                        </span>
+                      </div>
+                      <div class="row row--status row--later">
+                        <span class="lead"><Icon icon={MessagesSquare} weight="medium" /></span>
+                        <span class="row__name">Build a resume with your agent</span>
+                        <span class="row__sub">Chat with it: pick a format, or have it start from a master or a resume type.</span>
+                        <span class="row__end"><Badge>Coming soon</Badge></span>
+                      </div>
+                    </div>
+                  </Card>
+                </section>
+              {/if}
             {/if}
           {:else if step === "says"}
             {@render intro(
@@ -687,13 +761,15 @@
     </div>
   </div>
 
-  <footer class={["foot", stuck && "foot--stuck"]}>
-    <div class="foot__in">
-      {#if at > 0}<Button variant="ghost" kbd={fmtKbd("mod+[")} onclick={() => go(at - 1)}>Back</Button>{/if}
-      <span class="foot__space"></span>
-      <Button variant={onward.primary ? "primary" : "default"} kbd="⏎" onclick={next}>{onward.label}</Button>
-    </div>
-  </footer>
+  {#if !(step === "resume" && restoreOpen)}
+    <footer class={["foot", stuck && "foot--stuck"]}>
+      <div class="foot__in">
+        {#if at > 0}<Button variant="ghost" kbd={fmtKbd("mod+[")} onclick={() => go(at - 1)}>Back</Button>{/if}
+        <span class="foot__space"></span>
+        <Button variant={onward.primary ? "primary" : "default"} kbd="⏎" onclick={next}>{onward.label}</Button>
+      </div>
+    </footer>
+  {/if}
 </div>
 
 <style>
@@ -715,6 +791,9 @@
     max-width: 608px;
     margin-inline: auto;
     padding: calc(var(--toolbar-height) + var(--space-8)) var(--space-6) var(--space-8);
+  }
+  .column--wide {
+    max-width: 840px;
   }
 
   /*
@@ -832,6 +911,27 @@
   }
   .lead--gain {
     color: var(--gain-text);
+  }
+  .lead--ink {
+    color: var(--ink);
+  }
+  .sync-strip {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2-5) var(--space-5);
+  }
+  .sync-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: var(--gain);
+    flex: none;
+  }
+  .sync-strip__text {
+    font-size: var(--text-sm);
+    line-height: var(--leading-sm);
+    color: var(--ink-2);
   }
   .row--button .lead:not(.lead--gain, .lead--accent) {
     color: var(--ink-3);
