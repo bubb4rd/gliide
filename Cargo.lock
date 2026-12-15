@@ -1610,15 +1610,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "dirs 7.0.0",
  "resume-bench",
  "resume-core",
  "resume-ingest",
  "resume-llm",
  "resume-pipeline",
  "resume-render",
+ "resume-store",
+ "resume-sync",
  "resume-tailor",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

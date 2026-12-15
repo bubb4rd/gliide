@@ -29,6 +29,8 @@ enum Command {
     Tailor(cmd::tailor::Args),
     /// Compare routes (`agent:model`) per role on the fixture postings, and report how each does.
     Eval(cmd::eval::Args),
+    /// Back up and sync gliide's SQLite store with a private GitHub repository (`resume-sync`).
+    Sync(cmd::sync::Args),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -41,5 +43,6 @@ fn main() -> anyhow::Result<()> {
         Command::Rank(args) => cmd::score::rank_cmd(args),
         Command::Tailor(args) => cmd::tailor::run(args),
         Command::Eval(args) => cmd::eval::run(args),
+        Command::Sync(args) => cmd::sync::run(args),
     }
 }
