@@ -37,6 +37,7 @@
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
   import { logo } from "$lib/logo.svelte";
+  import { fmtKbd, mapUrl, revealLabel } from "$lib/platform";
   import { salaryText } from "$lib/salary";
   import { STATUS, STATUS_OPTIONS } from "$lib/status";
   import { app } from "$lib/stores/app.svelte";
@@ -289,7 +290,7 @@
     const done = await s.exportCover();
     if (!done) return;
     toast(`Saved ${done.fileName}`, {
-      action: { label: "Show in Finder", run: () => revealItemInDir(done.path) },
+      action: { label: revealLabel, run: () => revealItemInDir(done.path) },
     });
     void app.refreshApplications();
   }
@@ -311,7 +312,7 @@
     if (!done) return;
     const onFile = done.onFile === null ? "" : ` · ${Math.round(done.onFile)}% on file`;
     toast(`Saved ${done.fileName}${onFile}`, {
-      action: { label: "Show in Finder", run: () => revealItemInDir(done.path) },
+      action: { label: revealLabel, run: () => revealItemInDir(done.path) },
     });
     void app.refreshJobs();
     void app.refreshApplications();
@@ -410,7 +411,7 @@
   function openMap() {
     const place = places[mapAt ?? 0] ?? places[0];
     if (!place) return false;
-    const url = `https://maps.apple.com/?q=${encodeURIComponent(place.name)}&ll=${place.lat},${place.lon}`;
+    const url = mapUrl(place.lat, place.lon, place.name);
     openUrl(url).catch((e) => toast(appError(e).message, { tone: "danger" }));
   }
 
@@ -419,17 +420,17 @@
     { keys: [], label: "Export", run: () => void exportNow(), disabled: !ready },
     { keys: [], label: "Mark applied", run: markApplied, disabled: application?.status !== "saved" },
     { keys: [], label: "Re-run", run: rerun, disabled: !ready },
-    { keys: ["⌘Z"], label: "Undo", run: () => void s.undo(), disabled: !review?.canUndo },
-    { keys: ["⇧⌘Z"], label: "Redo", run: () => void s.redo(), disabled: !review?.canRedo },
+    { keys: [fmtKbd("mod+z")], label: "Undo", run: () => void s.undo(), disabled: !review?.canUndo },
+    { keys: [fmtKbd("shift+mod+z")], label: "Redo", run: () => void s.redo(), disabled: !review?.canRedo },
     { keys: [], label: "Salary range", run: openSalary, disabled: !row },
     { keys: [], label: "Posting link", run: openLink, disabled: !row },
     { keys: [], label: "Open in Maps", run: openMap, disabled: !places.length },
-    { keys: ["⌘⌫"], label: "Delete posting", run: () => void removeJob(), disabled: !row },
+    { keys: [fmtKbd("mod+Backspace")], label: "Delete posting", run: () => void removeJob(), disabled: !row },
     { keys: ["Tab"], label: nextTab, run: switchTab, disabled: tabs.length < 2 },
   ]);
   /** The Interview tab's commands that the review owns; the tab lists its own before them. */
   const INTERVIEW_KEYS: KeyCommand[] = $derived([
-    { keys: ["⌘⌫"], label: "Delete posting", run: () => void removeJob(), disabled: !row },
+    { keys: [fmtKbd("mod+Backspace")], label: "Delete posting", run: () => void removeJob(), disabled: !row },
     { keys: ["Tab"], label: nextTab, run: switchTab, disabled: tabs.length < 2 },
   ]);
   /** The letter tab's commands that the review owns; the letter lists its own rows' commands before them. */
@@ -547,7 +548,7 @@
       onclick={exportLetter}>Export letter</Button
     >
   {:else if onInterview && living === "live"}
-    <Button icon={CircleStop} kbd="⌘." onclick={() => interview?.endLive()}>End interview</Button>
+    <Button icon={CircleStop} kbd={fmtKbd("mod+.")} onclick={() => interview?.endLive()}>End interview</Button>
   {:else if onInterview && living === "readback"}
     <Button variant="ghost" kbd="Esc" onclick={() => interview?.closeLive()}>Back to prep</Button>
   {:else if onInterview && practicing}
@@ -556,7 +557,7 @@
     <Button
       variant="primary"
       icon={Check}
-      kbd="⌘⏎"
+      kbd={fmtKbd("mod+Enter")}
       disabled={!canSaveDebrief}
       onclick={() => interview?.saveDebrief()}>Save debrief</Button
     >
@@ -582,7 +583,7 @@
     square
     icon={Trash2}
     aria-label="Delete posting"
-    {@attach tip("Delete posting (⌘⌫)")}
+    {@attach tip(`Delete posting (${fmtKbd("mod+Backspace")})`)}
     disabled={!row}
     onclick={removeJob}
   />

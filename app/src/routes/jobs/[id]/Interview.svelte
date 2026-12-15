@@ -55,6 +55,7 @@
     type SentLine,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd, isMac, isModKey } from "$lib/platform";
   import { awaitingDebrief, endsAt, kindLabel, ROUND_KINDS, roundLine, when } from "$lib/rounds";
   import { app } from "$lib/stores/app.svelte";
   import {
@@ -217,7 +218,7 @@
   // ── Reminders, offered once under the first round you add (the round you added) ──
   let offering = $state<Round | null>(null);
   const offerable = $derived(
-    app.settings !== null && !app.settings.notifications.offered && !app.settings.notifications.interviews,
+    isMac && app.settings !== null && !app.settings.notifications.offered && !app.settings.notifications.interviews,
   );
 
   async function turnOn() {
@@ -553,7 +554,7 @@
     if (e.key === "Escape") {
       e.stopPropagation();
       form = null;
-    } else if (e.key === "Enter" && (e.metaKey || !(e.target instanceof HTMLTextAreaElement))) {
+    } else if (e.key === "Enter" && (isModKey(e) || !(e.target instanceof HTMLTextAreaElement))) {
       e.preventDefault();
       void save();
     }
@@ -654,7 +655,7 @@
   const KEYS: KeyCommand[] = $derived([
     ...(debriefRound
       ? [
-          { keys: ["⌘⏎"], label: "Save debrief", run: saveDebrief, disabled: !canSaveDebrief },
+          { keys: [fmtKbd("mod+Enter")], label: "Save debrief", run: saveDebrief, disabled: !canSaveDebrief },
           { keys: ["Esc"], label: "Leave it for later", run: leaveDebrief },
         ]
       : [
@@ -665,7 +666,7 @@
           { keys: ["P"], label: "Practice", run: () => startPractice(chosen), disabled: !canPractice },
         ]),
     { keys: ["A"], label: "Add interview", run: startAdd, disabled: busy },
-    { keys: ["⌘V"], label: "Paste an invite", run: () => void pasteInvite(), disabled: reading !== null },
+    { keys: [fmtKbd("mod+v")], label: "Paste an invite", run: () => void pasteInvite(), disabled: reading !== null },
     { keys: ["↑", "↓"], label: debriefRound ? "Select a round" : "Select a round or question" },
     {
       keys: ["⏎"],
@@ -886,7 +887,7 @@
           <Textarea bind:value={f.notes} placeholder="What to prepare, who else joins" onkeydown={onFieldKey} />
           {#if problem}<p class="meta problem" role="status">{problem}</p>{/if}
           <div class="form__foot">
-            {#if !f.id}<span class="meta">Or paste an invite (⌘V), or drop its .ics on the window</span>{/if}
+            {#if !f.id}<span class="meta">Or paste an invite ({fmtKbd("mod+v")}), or drop its .ics on the window</span>{/if}
             <Button variant="ghost" size="sm" kbd="Esc" onclick={() => (form = null)}>Cancel</Button>
             <Button variant="primary" size="sm" kbd="⏎" disabled={busy} onclick={() => void save()}
               >{f.id ? "Save" : "Add interview"}</Button
@@ -967,12 +968,12 @@
         <div class="empty">
           <p class="empty__title">No interview yet</p>
           <p class="meta">
-            When they reach out, add it here: paste the invite (⌘V) or drop its calendar file, and gliide fills in the
+            When they reach out, add it here: paste the invite ({fmtKbd("mod+v")}) or drop its calendar file, and gliide fills in the
             round.
           </p>
           <div class="empty__actions">
             <Button icon={CalendarPlus} kbd="A" onclick={startAdd}>Add interview</Button>
-            <Button variant="ghost" icon={ClipboardPaste} kbd="⌘V" onclick={() => void pasteInvite()}
+            <Button variant="ghost" icon={ClipboardPaste} kbd={fmtKbd("mod+v")} onclick={() => void pasteInvite()}
               >Paste an invite</Button
             >
           </div>

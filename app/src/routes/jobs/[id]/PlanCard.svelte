@@ -12,6 +12,7 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
   import type { ChangeView, ReviewView } from "$lib/api";
+  import { fmtKbd } from "$lib/platform";
   import { Button, Icon, Marked, tip } from "$lib/ui";
   import { signed, type Place } from "./place";
   import type { Session } from "./session.svelte";
@@ -138,7 +139,7 @@
     {#if offKeys.length}
       <Button size="sm" icon={CheckCheck} disabled={!ready} onclick={() => s.accept(offKeys)}>Turn on all</Button>
     {/if}
-    <span class="meta hint">Each edit shows on the page as it turns on; ⌘Z takes it back</span>
+    <span class="meta hint">Each edit shows on the page as it turns on; {fmtKbd("mod+z")} takes it back</span>
   </footer>
 </section>
 

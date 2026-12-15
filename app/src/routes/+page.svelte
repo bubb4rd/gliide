@@ -24,6 +24,7 @@
   import { appError, readInviteFile, type HomeMention } from "$lib/api";
   import { chooseResume, openResumeFile, RESUME_EXTENSIONS, RESUME_FORMATS } from "$lib/import";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd } from "$lib/platform";
   import { paste } from "$lib/paste.svelte";
   import { endedWhen, kindLabel, roundLine } from "$lib/rounds";
   import { app } from "$lib/stores/app.svelte";
@@ -301,7 +302,7 @@
         {@attach tip(home.active.thread.pinned ? "Unpin chat" : "Pin chat")}
       />
     {/if}
-    <Button variant="ghost" icon={SquarePen} kbd="⌘N" onclick={startNew}>New chat</Button>
+    <Button variant="ghost" icon={SquarePen} kbd={fmtKbd("mod+n")} onclick={startNew}>New chat</Button>
     {#if preview}
       <Button
         variant="ghost"

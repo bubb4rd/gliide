@@ -51,6 +51,9 @@ jobs:
         working-directory: app
         run: pnpm build
 
+      - name: Script & platform unit tests
+        run: node --test app/scripts/platform.test.mjs app/scripts/merge-latest-json.test.mjs
+
       - name: Rust tests
         run: cargo test --workspace --locked
 

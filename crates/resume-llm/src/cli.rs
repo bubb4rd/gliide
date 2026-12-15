@@ -15,8 +15,10 @@ use crate::{AgentKind, LlmError};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Windows `CreateProcessW` command-line limit in UTF-16 code units (including the terminating NUL).
-#[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
+pub(crate) const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
+
+/// Windows `cmd.exe` command-line limit in UTF-16 code units when invoking an unresolved `.cmd`/`.bat` shim.
+pub(crate) const WINDOWS_CMD_SHIM_LIMIT: usize = 8_191;
 
 /// Makes `cwd`, the empty folder a call runs in: nothing there for the agent to pick up as context.
 pub(crate) fn working_dir(agent: AgentKind, cwd: &Path) -> Result<(), LlmError> {
@@ -135,12 +137,18 @@ fn prepare_windows_command(
     }
 
     let std_cmd = cmd.as_std();
-    let len = windows_cmdline_utf16_len(std_cmd.get_program(), std_cmd.get_args());
-    if len > WINDOWS_CMDLINE_LIMIT {
+    let program = std_cmd.get_program();
+    let limit = if is_batch_script(Path::new(program)) {
+        WINDOWS_CMD_SHIM_LIMIT
+    } else {
+        WINDOWS_CMDLINE_LIMIT
+    };
+    let len = windows_cmdline_utf16_len(program, std_cmd.get_args());
+    if len > limit {
         return Err(LlmError::Agent {
             agent,
             message: format!(
-                "prompt too long for {} on Windows ({len} UTF-16 chars; Windows limits command lines to {WINDOWS_CMDLINE_LIMIT})",
+                "prompt too long for {} on Windows ({len} UTF-16 chars; limit is {limit})",
                 agent.name()
             ),
         });
@@ -150,9 +158,15 @@ fn prepare_windows_command(
     Ok(cmd)
 }
 
+/// True when `path` is a Windows `.cmd` or `.bat` batch script (invoked via `cmd.exe` with an 8,191-char limit).
+pub(crate) fn is_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
 /// Conservative UTF-16 command-line length for `CreateProcessW` (`program` + quoted `args` + NUL).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn windows_cmdline_utf16_len<'a>(
+pub(crate) fn windows_cmdline_utf16_len<'a>(
     program: &OsStr,
     args: impl IntoIterator<Item = &'a OsStr>,
 ) -> usize {
@@ -163,7 +177,6 @@ fn windows_cmdline_utf16_len<'a>(
     len
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn quoted_utf16_len(s: &OsStr) -> usize {
     // Each embedded quote and preceding backslashes may be escaped; count quotes + surrounding quotes.
     let text = s.to_string_lossy();
@@ -173,10 +186,8 @@ fn quoted_utf16_len(s: &OsStr) -> usize {
 
 /// If `bin` is an npm/pnpm `.cmd`/`.bat` shim that invokes `node` on a local JS entrypoint (`"%dp0%\...\cli.js"`),
 /// returns `(node_binary, script_path)` so callers can spawn `node` directly via `CreateProcessW`.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn resolve_npm_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
-    let ext = bin.extension()?.to_str()?;
-    if !ext.eq_ignore_ascii_case("cmd") && !ext.eq_ignore_ascii_case("bat") {
+pub(crate) fn resolve_npm_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !is_batch_script(bin) {
         return None;
     }
     let meta = std::fs::metadata(bin).ok()?;
@@ -203,7 +214,6 @@ fn resolve_npm_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Extracts the relative JS script path from a `%dp0%` / `%~dp0` reference inside an npm `.cmd` shim.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn extract_npm_shim_script(body: &str) -> Option<&str> {
     for token in body.split('"') {
         let Some(rest) = token

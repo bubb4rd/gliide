@@ -26,6 +26,7 @@
   } from "$lib/api";
   import { chooseResume } from "$lib/import";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { shell } from "$lib/stores/shell.svelte";
   import {
@@ -107,7 +108,7 @@
   });
 
   const KEYS: KeyCommand[] = $derived([
-    { keys: ["⌘", "⏎"], label: "Add to bank", run: () => void add(), disabled: !choices || adding },
+    { keys: [fmtKbd("mod+Enter")], label: "Add to bank", run: () => void add(), disabled: !choices || adding },
     { keys: ["Esc"], label: "Discard", run: () => void goto(leave) },
   ]);
 
@@ -203,7 +204,7 @@
     <a href={leave}>{back ? "Setup" : "Experience"}</a><Icon icon={ChevronRight} size={14} weight="medium" /><b>{file}</b>
   {/snippet}
   <Button variant="ghost" kbd="Esc" onclick={() => goto(leave)}>Discard</Button>
-  <Button variant="primary" icon={Check} kbd="⌘⏎" disabled={!view || adding} onclick={add}>Add to bank</Button>
+  <Button variant="primary" icon={Check} kbd={fmtKbd("mod+Enter")} disabled={!view || adding} onclick={add}>Add to bank</Button>
 </Toolbar>
 
 <div class={["split", shell.compact && "split--compact"]}>

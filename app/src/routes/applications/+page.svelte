@@ -49,6 +49,7 @@
   } from "$lib/api";
   import { applicationFit, scoreFit, type Fit } from "$lib/fit";
   import { bindKeys } from "$lib/keys";
+  import { fileManagerLabel, revealTargetLabel } from "$lib/platform";
   import { paste } from "$lib/paste.svelte";
   import { app } from "$lib/stores/app.svelte";
   import { perYear, salaryText } from "$lib/salary";
@@ -461,8 +462,8 @@
               <button
                 type="button"
                 class="file"
-                {@attach tip(`Show ${path} in Finder`)}
-                onclick={() => run(`show ${fileName(path)} in Finder`, () => revealItemInDir(path))}
+                {@attach tip(revealTargetLabel(path))}
+                onclick={() => run(`show ${fileName(path)} in ${fileManagerLabel}`, () => revealItemInDir(path))}
               >
                 {fileName(path)}
               </button>

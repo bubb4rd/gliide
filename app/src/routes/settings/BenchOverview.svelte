@@ -10,6 +10,7 @@
 <script lang="ts">
   import type { BenchHistory, BenchmarkView, IndexRoute, Role } from "$lib/api";
   import { AGENTS, makerOf, ROLES } from "$lib/agents";
+  import { deviceLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import {
     Card,
@@ -306,7 +307,7 @@
   let trendRole = $state<Role>("tailor");
   const trend = $derived<BenchHistory | null>(histories.find((h) => h.role === trendRole) ?? histories[0] ?? null);
   const snapshotLabels = $derived(
-    (trend?.snapshots ?? []).map((s) => `${day(s.at)} · ${s.source === "reference" ? "reference" : "this Mac"}`),
+    (trend?.snapshots ?? []).map((s) => `${day(s.at)} · ${s.source === "reference" ? "reference" : deviceLabel}`),
   );
   const trendLines = $derived.by((): TrendLine[] => {
     if (!trend) return [];
@@ -460,7 +461,7 @@
     <section class="section" aria-labelledby="bench-trend">
       <div class="section__head">
         <h3 id="bench-trend">Over time</h3>
-        <p>A role’s quality per route at each snapshot: gliide’s reference, then each day it ran on this Mac.</p>
+        <p>A role’s quality per route at each snapshot: gliide’s reference, then each day it ran on {deviceLabel}.</p>
       </div>
       <Card pad>
         <div class="trend__bar">
@@ -484,7 +485,7 @@
         {:else}
           <p class="note meta">
             One snapshot so far, the reference of {day(trend.snapshots[0]?.at ?? view.referenceDate)}. Each day you run
-            {ROLE_NAME[trend.role]} on this Mac adds one here.
+            {ROLE_NAME[trend.role]} on {deviceLabel} adds one here.
           </p>
         {/if}
       </Card>

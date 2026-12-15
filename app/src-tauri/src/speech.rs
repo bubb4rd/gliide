@@ -111,7 +111,7 @@ mod other {
     use super::*;
     use crate::dto::Heard;
 
-    const NOT_HERE: &str = "Spoken practice needs macOS for now.";
+    const NOT_HERE: &str = "Spoken practice isn’t available on this device yet.";
 
     pub fn status() -> SpeechStatus {
         unavailable(NOT_HERE)

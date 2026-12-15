@@ -14,6 +14,7 @@ import {
   type SpeechStatus,
   type Spoken,
 } from "$lib/api";
+import { isMac } from "$lib/platform";
 import { toast } from "$lib/ui";
 
 /** `base` then `heard`, a space between when both have words. */
@@ -143,7 +144,12 @@ export class Speech {
       const heard = await stopListening();
       this.#draft.set(joined(this.#base, heard.text));
       if (!heard.text.trim()) {
-        toast("Didn’t hear anything. Check the microphone in System Settings → Sound → Input.", { tone: "warn" });
+        toast(
+          isMac
+            ? "Didn’t hear anything. Check the microphone in System Settings → Sound → Input."
+            : "Didn’t hear anything. Check your microphone input settings.",
+          { tone: "warn" },
+        );
       } else {
         const s = this.spoken;
         this.spoken = s ? { ms: s.ms + heard.spoken.ms, words: s.words + heard.spoken.words } : heard.spoken;

@@ -465,8 +465,15 @@ async fn agent(app: &App, kind: AgentKind) -> std::result::Result<resume_llm::Ag
         Some(p) => Ok(resume_llm::Agent::new(kind, p)),
         None => resume_llm::Agent::discover(kind).await.map_err(|_| {
             format!(
-                "gliide can't find {} on this Mac. Install it, or set its path in Settings.",
-                kind.name()
+                "gliide can't find {} on {}. Install it, or set its path in Settings.",
+                kind.name(),
+                if cfg!(target_os = "macos") {
+                    "this Mac"
+                } else if cfg!(target_os = "windows") {
+                    "this PC"
+                } else {
+                    "this device"
+                }
             )
         }),
     }

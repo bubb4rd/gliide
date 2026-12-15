@@ -31,6 +31,7 @@
   import type { HomeActionCard, Theme } from "$lib/api";
   import { bindKeys } from "$lib/keys";
   import { modelName } from "$lib/models";
+  import { deviceLabel, deviceLabelCap, fmtKbd, isModKey, revealLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { theme } from "$lib/stores/theme.svelte";
   import {
@@ -255,7 +256,7 @@
     "Choose who does what: reading postings, tailoring, cover letters and interview coaching can each run on their own agent and model (Settings → Agents), with Fastest and Best edits presets. Settings opens over any screen. Postings now list the industry they ask for, and rewrites that run a line long are shortened to fit.";
   /** A release's notes for What's new: seven changes, two with leads, so it folds. */
   const WHATS_NEW = [
-    "- Practice out loud: Speak (⌘D) hears your answer on this Mac and keeps how long you took.",
+    `- Practice out loud: Speak (${fmtKbd("mod+d")}) hears your answer on ${deviceLabel} and keeps how long you took.`,
     "- Pull while closed: the feed can pull every 3 hours while gliide is closed (Settings → Feed).",
     "- Tell it hears a story out loud too, beside how long it should take.",
     "- Release notes open once on a new version, with the release’s picture.",
@@ -470,7 +471,7 @@
 
   function exportDemo() {
     toast("Saved globex_jr_sde_doe_resume.pdf · 77% on file", {
-      action: { label: "Show in Finder", run: () => {} },
+      action: { label: revealLabel, run: () => {} },
     });
   }
 
@@ -899,7 +900,7 @@
           { label: "Fits the page", value: "0.99" },
           { label: "Failed", value: 1, tone: "danger" },
         ],
-        note: "86 ×1.03 = 88. Code checks from This Mac’s run, Nov 16 · 36 runs.",
+        note: `86 ×1.03 = 88. Code checks from ${deviceLabelCap}’s run, Nov 16 · 36 runs.`,
       },
     },
   ];
@@ -1286,7 +1287,7 @@
                               {@attach focus}
                               onkeydown={(e) => {
                                 if (e.key === "Escape") editing = null;
-                                if (e.key === "Enter" && e.metaKey) saveEdit(change);
+                                if (e.key === "Enter" && isModKey(e)) saveEdit(change);
                               }}
                             />
                           {/snippet}
@@ -1484,7 +1485,7 @@
               <Badge dot>Saved</Badge>
             </div>
             <p class="label">Kbd</p>
-            <div class="row"><Kbd>⌘</Kbd><Kbd>K</Kbd><Kbd>Space</Kbd><Kbd>⏎</Kbd><Kbd>↑</Kbd></div>
+            <div class="row"><Kbd>{fmtKbd("mod")}</Kbd><Kbd>K</Kbd><Kbd>Space</Kbd><Kbd>⏎</Kbd><Kbd>↑</Kbd></div>
           </div>
         </Card>
 
@@ -1521,16 +1522,16 @@
             </div>
             <p class="label">SpeakButton · off · listening (ticks) · closing · unavailable (focusable, its tooltip says why)</p>
             <div class="row">
-              <SpeakButton openedAt={null} kbd="⌘D" onclick={() => (speakOpenedAt = performance.now())} />
+              <SpeakButton openedAt={null} kbd={fmtKbd("mod+d")} onclick={() => (speakOpenedAt = performance.now())} />
               <SpeakButton
                 openedAt={speakOpenedAt}
-                kbd="⌘D"
+                kbd={fmtKbd("mod+d")}
                 onclick={() => (speakOpenedAt = speakOpenedAt === null ? performance.now() : null)}
               />
               <SpeakButton openedAt={performance.now() - 95_000} busy onclick={() => {}} />
               <SpeakButton
                 openedAt={null}
-                off="macOS can’t hear your language on this Mac without sending it to Apple. Turn on Dictation in System Settings → Keyboard to add it."
+                off="On-device speech recognition isn’t available for your language on this device."
                 onclick={() => {}}
               />
             </div>
@@ -1580,7 +1581,7 @@
           {#snippet editingSnippet()}
             <Textarea size="lg" value="Built REST APIs and webhooks for the order API" aria-label="Your wording" />
           {/snippet}
-          <ChangeRow state="in" checked selected points={9} label="Editing" ontoggle={() => {}} text={line} editor={editingSnippet} meta="Editing: ⌘⏎ saves, Esc cancels" />
+          <ChangeRow state="in" checked selected points={9} label="Editing" ontoggle={() => {}} text={line} editor={editingSnippet} meta={`Editing: ${fmtKbd("mod+Enter")} saves, Esc cancels`} />
         </div>
       </Card>
     </section>
@@ -2353,7 +2354,7 @@
             <p class="label">LineTrend: a floor, gaps, dashes within a maker, end labels pushed apart</p>
             <LineTrend
               lines={trendLines}
-              snapshots={["Nov 16 · reference", "Nov 17 · this Mac", "Nov 18 · this Mac"]}
+              snapshots={["Nov 16 · reference", `Nov 17 · ${deviceLabel}`, `Nov 18 · ${deviceLabel}`]}
               y={trendY}
               floor={{ value: 200 / 3, label: "An empty suggestion scores 66.7" }}
               label="Tailoring quality (specimen)"

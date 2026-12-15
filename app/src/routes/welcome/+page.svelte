@@ -44,6 +44,7 @@
   import { CATEGORY, COUNTRIES, EMPLOYMENT, SENIORITY, countryName } from "$lib/feed";
   import { RESUME_FORMATS, chooseResume, watchResumeDrop } from "$lib/import";
   import { bindKeys } from "$lib/keys";
+  import { deviceLabel, fmtKbd, osLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { feed } from "$lib/stores/feed.svelte";
   import { theme } from "$lib/stores/theme.svelte";
@@ -184,7 +185,7 @@
   /** "Anthropic · 2.1.0 · Max" once found; before it's checked, whose plan it runs on. */
   function metaOf(info: AgentInfo, status: AgentStatus | null) {
     if (!status) return `${info.maker}, ${info.plan}`;
-    if (!status.found) return `${info.maker} · not installed on this Mac`;
+    if (!status.found) return `${info.maker} · not installed on ${deviceLabel}`;
     return [info.maker, status.version, status.plan].filter(Boolean).join(" · ");
   }
   const agentBadge = $derived(badgeOf(agent));
@@ -604,7 +605,7 @@
             <div class="field field--bare turn" style:--i="2">
               <span class="field__text">
                 <span class="row__name">Theme</span>
-                <span class="row__sub">Light is paper and ink; System follows your Mac.</span>
+                <span class="row__sub">Light is paper and ink; System follows {osLabel}.</span>
               </span>
               <Segmented
                 options={THEMES}
@@ -688,7 +689,7 @@
 
   <footer class={["foot", stuck && "foot--stuck"]}>
     <div class="foot__in">
-      {#if at > 0}<Button variant="ghost" kbd="⌘[" onclick={() => go(at - 1)}>Back</Button>{/if}
+      {#if at > 0}<Button variant="ghost" kbd={fmtKbd("mod+[")} onclick={() => go(at - 1)}>Back</Button>{/if}
       <span class="foot__space"></span>
       <Button variant={onward.primary ? "primary" : "default"} kbd="⏎" onclick={next}>{onward.label}</Button>
     </div>

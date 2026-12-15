@@ -2,6 +2,7 @@
 // canvas, active thread, and live Desk preview).
 
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { revealLabel } from "$lib/platform";
 import {
   appError,
   cancel,
@@ -219,7 +220,7 @@ class HomeStore {
       toast(`Exported ${exported.fileName}`, {
         tone: "gain",
         action: {
-          label: "Show in Finder",
+          label: revealLabel,
           run: () => void revealItemInDir(exported.path),
         },
       });

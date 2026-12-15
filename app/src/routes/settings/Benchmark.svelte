@@ -32,6 +32,7 @@
   } from "$lib/api";
   import { AGENT_LIST, AGENTS, ROLES } from "$lib/agents";
   import type { KeyBindings } from "$lib/keys";
+  import { deviceLabel, deviceLabelCap } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { benchmark } from "$lib/stores/benchmark.svelte";
   import BenchOverview from "./BenchOverview.svelte";
@@ -176,8 +177,8 @@
     if (!d) return "";
     if (from === "thisMac")
       return active && run?.plan.roles.includes(role)
-        ? `This Mac’s run so far · ${plural(d.runs, "run")}`
-        : `This Mac’s run, ${day(d.at)} · ${plural(d.runs, "run")}`;
+        ? `${deviceLabelCap}’s run so far · ${plural(d.runs, "run")}`
+        : `${deviceLabelCap}’s run, ${day(d.at)} · ${plural(d.runs, "run")}`;
     return `gliide’s reference, ${day(view?.referenceDate ?? d.at)} · ${plural(d.runs, "run")}`;
   }
   /** The quality and the timing come from different sources. */
@@ -194,7 +195,7 @@
     if (from === "reference") return `the reference (${plural(d.runs, "run")})`;
     const latest =
       !!run && run.plan.roles.includes(role) && run.plan.routes.some((x) => x.agent === r.agent && x.model === r.model);
-    return `this Mac’s ${latest && run ? (run.plan.quick ? "quick " : "full ") : ""}run (${plural(d.runs, "run")})`;
+    return `${deviceLabel}’s ${latest && run ? (run.plan.quick ? "quick " : "full ") : ""}run (${plural(d.runs, "run")})`;
   }
 
   // ── Kept (Tailoring): your decisions against your average ──
@@ -246,7 +247,7 @@
         { label: "Reliability × 20%", value: `${int(s.reliability)} → ${one(0.2 * s.reliability)}` },
         { label: "Speed × 20%", value: `${int(s.speed)} → ${one(0.2 * s.speed)}` },
       ],
-      note: [tieNote(r), scoreFrom(r), r.timingFrom === "reference" ? "A run on this Mac would time it here." : ""]
+      note: [tieNote(r), scoreFrom(r), r.timingFrom === "reference" ? `A run on ${deviceLabel} would time it here.` : ""]
         .filter(Boolean)
         .join(" "),
     };
@@ -450,13 +451,13 @@
    *  that's the other source. */
   function subLine(r: BenchRoute) {
     const d = timed(r);
-    const source = d ? (r.timingFrom === "thisMac" ? "This Mac" : "Reference") : AGENTS[r.agent].name;
+    const source = d ? (r.timingFrom === "thisMac" ? deviceLabelCap : "Reference") : AGENTS[r.agent].name;
     const kept = keptNote(r);
     const busy = busyOn(r);
     const bits = busy ? [] : [kept?.short ?? source];
     if (isCurrent(role, r)) bits.push("In use");
     if (queued(r)) bits.push("Queued");
-    const quality = split(r) ? `Quality from ${r.qualityFrom === "thisMac" ? "this Mac" : "the reference"}, which has more runs` : null;
+    const quality = split(r) ? `Quality from ${r.qualityFrom === "thisMac" ? deviceLabel : "the reference"}, which has more runs` : null;
     const tipText = [kept ? `${source} · ${kept.long}` : busy ? `${source} · Running` : null, quality].filter(Boolean);
     return { text: bits.join(" · "), busy, tip: tipText.length ? tipText.join(". ") : null };
   }
@@ -465,7 +466,7 @@
     const none = routes.filter((r) => !r.reference && !r.thisMac).map(nameOf);
     const unscored = routes.filter((r) => (r.reference || r.thisMac) && r.score?.composite == null).map(nameOf);
     const parts = [
-      none.length && `${andList(none)}: not in the reference, and not run on this Mac.`,
+      none.length && `${andList(none)}: not in the reference, and not run on ${deviceLabel}.`,
       unscored.length && `${andList(unscored)}: timed, but quality isn’t scored for ${lower(role)}.`,
     ].filter(Boolean);
     return parts.join(" ") || "Every route has a score.";
@@ -496,7 +497,7 @@
         : here !== null
           ? `${sec(here)} typical ${where}; not in the reference`
           : ref !== null
-            ? `${sec(ref)} typical in the reference; not timed on this Mac yet`
+            ? `${sec(ref)} typical in the reference; not timed on ${deviceLabel} yet`
             : "",
     );
     return bits.filter(Boolean).join(" · ");
@@ -543,7 +544,7 @@
       at.roles.push(lower(id));
       by.set(rid(w), at);
     }
-    const later = active ? "until this run reaches it" : "until you run it on this Mac";
+    const later = active ? "until this run reaches it" : `until you run it on ${deviceLabel}`;
     return {
       best: [...by.values()],
       after: unscored.length
@@ -792,7 +793,7 @@
 
   {#if showSetup}
     <Card pad as="section" aria-labelledby="bench-setup">
-      <h3 class="setup__head" id="bench-setup">Run on this Mac</h3>
+      <h3 class="setup__head" id="bench-setup">Run on {deviceLabel}</h3>
       <p class="setup__lede">
         The bundled suite: 12 sample postings against the sample resume, Jane Doe, each with hand-checked answers. It
         runs on your own agents, so it spends your plans’ quota.
@@ -932,7 +933,7 @@
             <p>Writing is timed and checked for a valid answer; nothing scores a cover letter’s quality yet.</p>
           {/if}
           <p>
-            Quality comes from the source with more runs (this Mac on a tie); reliability and speed from this Mac once it
+            Quality comes from the source with more runs ({deviceLabel} on a tie); reliability and speed from {deviceLabel} once it
             has runs, else from gliide’s reference. Hover a number for what it’s made of; open a route for its three
             sources side by side.
           </p>
@@ -941,12 +942,12 @@
     </Card>
     <p class="meta footnote">
       Reference: gliide’s own run of {day(view.referenceDate)}, the 12 sample postings against the sample resume, shipped
-      with this release; it spent none of your quota. This Mac: {macLine(run)}. A route’s quality comes from whichever of
-      the two has more runs, this Mac on a tie, so a quick run here doesn’t outweigh the reference’s full one; its
-      reliability and speed come from this Mac as soon as it has runs, since that’s how fast it answers for you. Your use:
-      the calls you’ve made, timed on this Mac. Kept: what you did with each route’s suggested changes when you exported
+      with this release; it spent none of your quota. {deviceLabelCap}: {macLine(run)}. A route’s quality comes from whichever of
+      the two has more runs, {deviceLabel} on a tie, so a quick run here doesn’t outweigh the reference’s full one; its
+      reliability and speed come from {deviceLabel} as soon as it has runs, since that’s how fast it answers for you. Your use:
+      the calls you’ve made, timed on {deviceLabel}. Kept: what you did with each route’s suggested changes when you exported
       (kept on or reworded counts as kept). Claude Code reports cost; Codex and Antigravity costs are estimated from list
-      prices. Nothing leaves this Mac.
+      prices. Nothing leaves {deviceLabel}.
     </p>
   {/if}
 </div>
@@ -1013,7 +1014,7 @@
           <p class="meta lead__line">
             {active && run?.plan.roles.includes(role)
               ? "This run scores it when it gets there."
-              : "Neither the reference nor a run on this Mac has it. A run here scores it."}
+              : `Neither the reference nor a run on ${deviceLabel} has it. A run here scores it.`}
           </p>
         {/if}
       </div>
@@ -1059,7 +1060,7 @@
     {#if key === "score"}
       <span
         class="none"
-        {@attach tip(`${nameOf(r)} isn’t in the reference for ${lower(role)}, and hasn’t run on this Mac.`)}>Not run</span
+        {@attach tip(`${nameOf(r)} isn’t in the reference for ${lower(role)}, and hasn’t run on ${deviceLabel}.`)}>Not run</span
       >
     {/if}
   {:else if key === "score"}
@@ -1102,11 +1103,11 @@
   {@const s = r.score}
   {@const m = keptMultiplier(s)}
   {@const both = s && !split(r) ? (r.timingFrom ?? r.qualityFrom) : null}
-  {@const from = both === "thisMac" ? "this Mac’s run" : "the reference"}
+  {@const from = both === "thisMac" ? `${deviceLabel}’s run` : "the reference"}
   {@const keptScored = role === "tailor" && m !== null && !!r.yours?.kept?.decided}
   {@const cols = [
     { id: "reference", label: "Reference", d: r.reference },
-    { id: "thisMac", label: "This Mac", d: r.thisMac },
+    { id: "thisMac", label: deviceLabelCap, d: r.thisMac },
   ] as const}
   <div class="well" id="bench-{role}-{rid(r)}">
     <p class="sum">

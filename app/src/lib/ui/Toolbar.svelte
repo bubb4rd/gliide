@@ -9,6 +9,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import { isMac } from "$lib/platform";
   import { shell } from "$lib/stores/shell.svelte";
   import Button from "./Button.svelte";
 
@@ -29,7 +30,7 @@
     over && "toolbar--over",
     clear && "toolbar--clear",
   ]}
-  data-tauri-drag-region="deep"
+  data-tauri-drag-region={isMac ? "deep" : undefined}
 >
   {#if shell.compact && !shell.bare}
     <Button
@@ -56,8 +57,8 @@
     box-shadow: inset 0 -1px 0 var(--line);
     user-select: none;
   }
-  /* Traffic lights: 20px inset + three 12px lights 8px apart, then the column padding. */
-  .toolbar--compact {
+  /* Traffic lights (macOS overlay titlebar): 20px inset + three 12px lights 8px apart, then the column padding. */
+  :global(html[data-platform="macos"]) .toolbar--compact {
     padding-inline-start: calc(var(--space-5) + 3 * 12px + 2 * var(--space-2) + var(--space-4));
   }
   .toolbar--over {

@@ -7,6 +7,7 @@
   import type { HTMLAttributes } from "svelte/elements";
   import ClipboardPaste from "@lucide/svelte/icons/clipboard-paste";
   import ImageUp from "@lucide/svelte/icons/image-up";
+  import { fmtKbd } from "$lib/platform";
   import Button from "./Button.svelte";
   import FileDrop from "./FileDrop.svelte";
 
@@ -33,7 +34,7 @@
     text={busy ? "Setting the photo…" : over ? "Drop to set the photo" : "Drop an image here"}
   />
   <div class="actions">
-    <Button size="sm" icon={ClipboardPaste} kbd="⌘V" disabled={busy} onclick={onpaste}>Paste</Button>
+    <Button size="sm" icon={ClipboardPaste} kbd={fmtKbd("mod+v")} disabled={busy} onclick={onpaste}>Paste</Button>
     <Button size="sm" disabled={busy} onclick={onchoose}>Choose file…</Button>
     {#if set}<Button size="sm" variant="ghost" class="remove" disabled={busy} onclick={onremove}>Remove</Button>{/if}
   </div>

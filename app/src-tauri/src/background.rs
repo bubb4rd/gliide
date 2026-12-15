@@ -19,7 +19,7 @@ pub const FLAG: &str = "--pull-feed";
 pub fn headless() -> i32 {
     let say = |line: &str| eprintln!("gliide {FLAG}: {line}");
     let Some(dir) = data_dir() else {
-        say("no data folder: HOME isn't set");
+        say("no app data folder available");
         return 1;
     };
     if !dir.join(STORE_FILE).is_file() {

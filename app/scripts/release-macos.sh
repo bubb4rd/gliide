@@ -153,12 +153,14 @@ case $bundle in
 esac
 latest=$(dirname "$bundle")/latest.json
 url="https://github.com/bubb4rd/gliide/releases/download/v$version/$(basename "$bundle")"
-VERSION=$version URL=$url SIG=$(cat "$bundle.sig") PLATFORMS=$platforms NOTES=${RELEASE_NOTES:-} node -e '
-	const { VERSION, URL, SIG, PLATFORMS, NOTES } = process.env;
-	const platforms = Object.fromEntries(PLATFORMS.split(" ").map((p) => [p, { signature: SIG, url: URL }]));
-	const latest = { version: VERSION, notes: NOTES, pub_date: new Date().toISOString(), platforms };
-	require("fs").writeFileSync(process.argv[1], JSON.stringify(latest, null, 2) + "\n");
-' "$latest"
+set -- --version "$version" --notes "${RELEASE_NOTES:-}" --out "$latest"
+if [ -n "${EXISTING_LATEST_JSON:-}" ] && [ -f "$EXISTING_LATEST_JSON" ]; then
+	set -- --base "$EXISTING_LATEST_JSON" "$@"
+fi
+for p in $platforms; do
+	set -- "$@" --platform "$p" --url "$url" --sig-file "$bundle.sig"
+done
+node scripts/merge-latest-json.mjs "$@"
 
 dmg=$(printf '%s\n' "$built" | grep '\.dmg$' | head -n 1)
 echo "Ready to share: attach all three to the GitHub release v$version, marked latest:"

@@ -29,6 +29,7 @@
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import { appError, editTargets, type EditTargets, type SalaryRange } from "$lib/api";
   import { makerIcon } from "$lib/agents";
+  import { fmtKbd } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { Button, CompanyMark, Icon, type KeyCommand, Menu, Thinking, tip, toast } from "$lib/ui";
   import ChatJob from "./ChatJob.svelte";
@@ -93,7 +94,7 @@
   /** The chat's own keys, listed (the composer's act in the field, a card's on the focused card) before the screen's. */
   const CHAT_KEYS: KeyCommand[] = $derived([
     { keys: ["⏎"], label: "Send" },
-    { keys: ["⇧⏎"], label: "New line" },
+    { keys: [fmtKbd("shift+Enter")], label: "New line" },
     { keys: ["@"], label: "Point at a part" },
     { keys: ['"'], label: "Quote a line" },
     { keys: ["/"], label: "Quick asks" },
@@ -180,8 +181,8 @@
       later > 0 && (later === 1 ? "the ask after it leaves the thread" : `the ${later} asks after it leave the thread`),
       accepted > 0 &&
         (accepted === 1
-          ? "1 accepted edit leaves the page (⌘Z brings it back)"
-          : `${accepted} accepted edits leave the page (⌘Z brings them back)`),
+          ? `1 accepted edit leaves the page (${fmtKbd("mod+z")} brings it back)`
+          : `${accepted} accepted edits leave the page (${fmtKbd("mod+z")} brings them back)`),
     ].filter((p) => p !== false);
     if (!parts.length) return null;
     const sentence = parts.join(", and ");

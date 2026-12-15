@@ -37,6 +37,7 @@
   } from "$lib/api";
   import { makerIcon } from "$lib/agents";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd, isModKey } from "$lib/platform";
   import { kindLabel } from "$lib/rounds";
   import { app } from "$lib/stores/app.svelte";
   import { themeLabel } from "$lib/stories";
@@ -301,7 +302,7 @@
   });
 
   const KEYS: KeyCommand[] = $derived([
-    { keys: ["⌘⏎"], label: "Send answers", run: () => void send(note), disabled: !counts?.answered || working !== null },
+    { keys: [fmtKbd("mod+Enter")], label: "Send answers", run: () => void send(note), disabled: !counts?.answered || working !== null },
     { keys: [], label: "Ask new questions", run: () => void ask(true), disabled: working !== null },
     ...keys,
   ]);
@@ -314,7 +315,7 @@
   );
 
   function onNoteKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey && !e.metaKey) {
+    if (e.key === "Enter" && !e.shiftKey && !isModKey(e)) {
       e.preventDefault();
       void send(note);
     }
@@ -403,7 +404,7 @@
                 variant="primary"
                 size="sm"
                 icon={ArrowUp}
-                kbd="⌘⏎"
+                kbd={fmtKbd("mod+Enter")}
                 disabled={!counts?.answered || working !== null}
                 onclick={() => void send(note)}>Send answers</Button
               >

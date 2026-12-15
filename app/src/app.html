@@ -5,10 +5,21 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>gliide</title>
     <script>
-      // Before first paint: the native sidebar material (set by window.rs) and the last theme, so a dark window
-      // never flashes light. The theme store keeps `ez-theme` current; settings stay the source of truth.
+      // Before first paint: the host OS, the native sidebar material (set by window.rs), and the last theme, so a
+      // dark or Windows window never flashes the wrong chrome. The theme store keeps `ez-theme` current; settings stay
+      // the source of truth.
       (() => {
         const root = document.documentElement;
+        const ez = window.__EZ_PLATFORM__;
+        const platform =
+          ez === "macos" || ez === "windows" || ez === "other"
+            ? ez
+            : /Mac|iPhone|iPad|iPod/i.test(navigator.platform)
+              ? "macos"
+              : /Win/i.test(`${navigator.platform} ${navigator.userAgent}`)
+                ? "windows"
+                : "other";
+        root.dataset.platform = platform;
         if (window.__EZ_VIBRANCY__) root.dataset.vibrancy = "";
         const theme = localStorage.getItem("ez-theme");
         const dark = theme === "dark" || (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);

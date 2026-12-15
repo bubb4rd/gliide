@@ -39,6 +39,7 @@
     type WhatsNew as Release,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd, isMac } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { benchmark } from "$lib/stores/benchmark.svelte";
   import { feed } from "$lib/stores/feed.svelte";
@@ -277,7 +278,7 @@
       <button class="scrim" type="button" aria-label="Hide sidebar" onclick={() => (shell.sidebarOpen = false)}></button>
     {/if}
     <aside class={["sidebar", shell.sidebarOpen && "sidebar--open"]} aria-label="Sidebar">
-      <div class="sidebar__top" data-tauri-drag-region></div>
+      <div class="sidebar__top" data-tauri-drag-region={isMac ? "" : undefined}></div>
 
       <div class="sidebar__tools">
         <button
@@ -288,7 +289,7 @@
         >
           <Icon icon={Search} size={14} />
           <span class="search-trigger__label">Search…</span>
-          <Kbd>⌘K</Kbd>
+          <Kbd>{fmtKbd("mod+k")}</Kbd>
         </button>
         <Button
           variant="ghost"
@@ -296,7 +297,7 @@
           icon={SquarePen}
           aria-label="New chat"
           onclick={newChat}
-          {@attach tip("New chat (⌘N)")}
+          {@attach tip(`New chat (${fmtKbd("mod+n")})`)}
         />
       </div>
 
@@ -480,16 +481,27 @@
 
   .sidebar {
     display: grid;
-    grid-template-rows: var(--toolbar-height) auto auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-2);
     min-width: 0;
     min-height: 0;
     overflow: hidden;
-    padding: 0 var(--space-3) var(--space-3);
+    padding: var(--space-3) var(--space-3) var(--space-3);
     background: var(--sidebar);
     box-shadow: inset -1px 0 0 var(--line);
     user-select: none;
+  }
+  .sidebar__top {
+    display: none;
+  }
+  /* macOS overlay titlebar: reserve 52px at the top of the sidebar for the traffic lights. */
+  :global(html[data-platform="macos"]) .sidebar {
+    grid-template-rows: var(--toolbar-height) auto auto minmax(0, 1fr) auto;
+    padding-top: 0;
+  }
+  :global(html[data-platform="macos"]) .sidebar__top {
+    display: block;
   }
   .sidebar__tools {
     display: flex;

@@ -41,6 +41,7 @@
     type Spoken,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { deviceLabel, fmtKbd } from "$lib/platform";
   import { interviewer, kindLabel } from "$lib/rounds";
   import { Speech } from "$lib/speech.svelte";
   import {
@@ -363,7 +364,7 @@
           disabled: !answer.trim() || !open || speech.opening,
         },
     {
-      keys: ["⌘D"],
+      keys: [fmtKbd("mod+d")],
       label: speech.listening ? "Stop speaking" : "Speak your answer",
       run: speak,
       disabled: !open || speech.busy || !!speech.off,
@@ -371,8 +372,8 @@
     { keys: ["N"], label: "Next question", run: () => void skip(), disabled: !open || skipping },
     ...(stepping !== null ? [{ keys: ["Esc"], label: "Take back your answer", run: () => void takeBack() }] : []),
     ...(guard ? [{ keys: ["Esc"], label: "Keep going", run: keepGoing }] : []),
-    ...(paused ? [{ keys: ["⌘R"], label: "Try again", run: () => void retry() }] : []),
-    { keys: ["⌘."], label: "End interview", run: end, disabled: ending },
+    ...(paused ? [{ keys: [fmtKbd("mod+r")], label: "Try again", run: () => void retry() }] : []),
+    { keys: [fmtKbd("mod+.")], label: "End interview", run: end, disabled: ending },
     ...keys,
   ]);
 
@@ -397,10 +398,10 @@
   const hint = $derived.by(() => {
     if (stepping !== null) return "The clock waits. Take back puts your answer back in the box.";
     if (paused) return `Paused at ${clockText(elapsed)} until ${who.name}’s turn comes. Nothing you said is lost.`;
-    if (speech.listening) return "Listening on this Mac. ⌘D or Send closes the mic; then the words are yours to fix.";
+    if (speech.listening) return `Listening on ${deviceLabel}. ${fmtKbd("mod+d")} or Send closes the mic; then the words are yours to fix.`;
     return speech.off
       ? "No feedback until you end. Answer as you would out loud."
-      : "No feedback until you end. Say it with ⌘D, or type it.";
+      : `No feedback until you end. Say it with ${fmtKbd("mod+d")}, or type it.`;
   });
 </script>
 
@@ -456,7 +457,7 @@
                 >
               </p>
               <p class="acts">
-                <Button size="sm" icon={RotateCcw} kbd="⌘R" onclick={() => void retry()}>Try again</Button>
+                <Button size="sm" icon={RotateCcw} kbd={fmtKbd("mod+r")} onclick={() => void retry()}>Try again</Button>
                 <Button variant="ghost" size="sm" disabled={ending} onclick={() => void finish()}>End here</Button>
                 <span class="meta"
                   >End here reads back the {answers === 1 ? "answer" : `${answers} answers`} you gave.</span
@@ -512,7 +513,7 @@
             openedAt={speech.openedAt}
             busy={!open || speech.busy}
             off={speech.off}
-            kbd="⌘D"
+            kbd={fmtKbd("mod+d")}
             onclick={speak}
           />
           <Button
