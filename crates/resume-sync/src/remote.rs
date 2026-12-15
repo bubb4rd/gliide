@@ -6,7 +6,7 @@ use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
-use crate::SyncError;
+use crate::{RepoSnapshot, SyncError};
 
 /// Identifies a remote repository and branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,5 +157,16 @@ pub trait Remote: Send + Sync {
                 committed_at: None,
             })
         }
+    }
+
+    /// Optional fast-path to download the full synced snapshot for `commit_sha` in a single archive request
+    /// (for example GitHub's `/tarball/{commit_sha}`). Returns `Ok(None)` when unsupported or unavailable so
+    /// callers seamlessly fall back to [`Remote::get_blob`].
+    fn get_archive(
+        &self,
+        _repo: &RepoRef,
+        _commit_sha: &str,
+    ) -> impl Future<Output = Result<Option<RepoSnapshot>, SyncError>> + Send {
+        async { Ok(None) }
     }
 }

@@ -3,15 +3,22 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::join;
+use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use resume_store::Store;
 
 use crate::format::{self, BackupManifest, ImportMode, ImportReport, ImportSelection, content_hash};
 use crate::merge::{self, Conflict, ConflictChoice};
-use crate::remote::{HeadCheck, Remote, RepoInfo, RepoRef, TreeUpdate};
+use crate::remote::{HeadCheck, Remote, RemoteTree, RepoInfo, RepoRef, TreeUpdate};
 use crate::state::{
     SyncState, TreeEntry, load_sync_state, load_sync_tree, replace_sync_tree, save_sync_state,
 };
 use crate::{RepoSnapshot, SyncError};
+
+/// Max concurrent blob GETs when fetching individual files from the Git Data API.
+const BLOB_FETCH_CONCURRENCY: usize = 12;
+/// Minimum uncached blob count before preferring a single-request archive download (`Remote::get_archive`).
+const ARCHIVE_BLOB_THRESHOLD: usize = 6;
 
 /// Classification of an existing private repository inspected before connecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,8 +145,20 @@ pub async fn inspect_repo<R: Remote>(
     name: &str,
     branch_override: Option<&str>,
 ) -> Result<RepoProbe, SyncError> {
+    let (probe, _) = inspect_repo_with_tree(remote, owner, name, branch_override).await?;
+    Ok(probe)
+}
+
+async fn inspect_repo_with_tree<R: Remote>(
+    remote: &R,
+    owner: &str,
+    name: &str,
+    branch_override: Option<&str>,
+) -> Result<(RepoProbe, Option<RemoteTree>), SyncError> {
     let info = ensure_private(remote, owner, name).await?;
     let branch = branch_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(&info.default_branch)
         .to_owned();
     let repo = RepoRef {
@@ -147,9 +166,8 @@ pub async fn inspect_repo<R: Remote>(
         name: info.name.clone(),
         branch: branch.clone(),
     };
-    let (kind, head_sha) = match remote.check_head(&repo, None).await? {
-        HeadCheck::EmptyRepo => (RepoKind::Empty, None),
-        HeadCheck::NotModified => (RepoKind::Empty, None),
+    let (kind, head_sha, tree) = match remote.check_head(&repo, None).await? {
+        HeadCheck::EmptyRepo | HeadCheck::NotModified => (RepoKind::Empty, None, None),
         HeadCheck::Head { commit_sha, .. } => {
             let tree = remote.get_tree(&repo, &commit_sha).await?;
             let kind = if tree.entries.contains_key("gliide.json") {
@@ -159,15 +177,18 @@ pub async fn inspect_repo<R: Remote>(
             } else {
                 RepoKind::OtherFiles
             };
-            (kind, Some(commit_sha))
+            (kind, Some(commit_sha), Some(tree))
         }
     };
-    Ok(RepoProbe {
-        info,
-        branch,
-        kind,
-        head_sha,
-    })
+    Ok((
+        RepoProbe {
+            info,
+            branch,
+            kind,
+            head_sha,
+        },
+        tree,
+    ))
 }
 
 /// Inspects a private repository and reads a validated summary of its gliide backup (if any) without writing to SQLite.
@@ -177,7 +198,8 @@ pub async fn preview_repo<R: Remote>(
     name: &str,
     branch_override: Option<&str>,
 ) -> Result<RepoPreview, SyncError> {
-    let probe = inspect_repo(remote, owner, name, branch_override).await?;
+    let (probe, remote_tree) =
+        inspect_repo_with_tree(remote, owner, name, branch_override).await?;
     let Some(commit_sha) = probe.head_sha.clone() else {
         return Ok(RepoPreview {
             probe,
@@ -192,14 +214,14 @@ pub async fn preview_repo<R: Remote>(
         name: probe.info.name.clone(),
         branch: probe.branch.clone(),
     };
-    let meta = remote.commit_meta(&repo, &commit_sha).await.ok();
-    let commit_message = meta
-        .as_ref()
-        .map(|m| m.message.clone())
-        .filter(|m| !m.is_empty());
-    let commit_at = meta.and_then(|m| m.committed_at);
 
     if probe.kind != RepoKind::GliideRepo {
+        let meta = remote.commit_meta(&repo, &commit_sha).await.ok();
+        let commit_message = meta
+            .as_ref()
+            .map(|m| m.message.clone())
+            .filter(|m| !m.is_empty());
+        let commit_at = meta.and_then(|m| m.committed_at);
         return Ok(RepoPreview {
             probe,
             commit_message,
@@ -209,15 +231,23 @@ pub async fn preview_repo<R: Remote>(
         });
     }
 
-    let remote_tree = remote.get_tree(&repo, &commit_sha).await?;
-    let mut incoming = RepoSnapshot::new();
-    for (path, blob_sha) in &remote_tree.entries {
-        if !is_synced_path(path) {
-            continue;
-        }
-        let bytes = remote.get_blob(&repo, blob_sha).await?;
-        incoming.insert(path.clone(), bytes);
-    }
+    let remote_tree = match remote_tree {
+        Some(tree) => tree,
+        None => remote.get_tree(&repo, &commit_sha).await?,
+    };
+
+    let (meta_res, incoming_res) = join(
+        remote.commit_meta(&repo, &commit_sha),
+        fetch_preview_snapshot(remote, &repo, &commit_sha, &remote_tree),
+    )
+    .await;
+    let meta = meta_res.ok();
+    let commit_message = meta
+        .as_ref()
+        .map(|m| m.message.clone())
+        .filter(|m| !m.is_empty());
+    let commit_at = meta.and_then(|m| m.committed_at);
+    let incoming = incoming_res?;
 
     match format::validate_snapshot(&incoming) {
         Ok(parsed) => Ok(RepoPreview {
@@ -235,6 +265,97 @@ pub async fn preview_repo<R: Remote>(
             validation_error: Some(err.to_string()),
         }),
     }
+}
+
+async fn fetch_preview_snapshot<R: Remote>(
+    remote: &R,
+    repo: &RepoRef,
+    commit_sha: &str,
+    remote_tree: &RemoteTree,
+) -> Result<RepoSnapshot, SyncError> {
+    let preview_entries: Vec<(String, String)> = remote_tree
+        .entries
+        .iter()
+        .filter(|(path, _)| is_preview_path(path))
+        .map(|(path, sha)| (path.clone(), sha.clone()))
+        .collect();
+
+    if preview_entries.len() >= ARCHIVE_BLOB_THRESHOLD
+        && let Some(mut archive) = remote.get_archive(repo, commit_sha).await?
+    {
+        let mut incoming = RepoSnapshot::new();
+        for path in remote_tree.entries.keys() {
+            if is_synced_path(path)
+                && let Some(bytes) = archive.remove(path)
+            {
+                incoming.insert(path.clone(), bytes);
+            }
+        }
+        let still_missing: Vec<(String, String)> = preview_entries
+            .into_iter()
+            .filter(|(path, _)| !incoming.contains_key(path))
+            .collect();
+        for (path, bytes) in fetch_blobs_concurrent(remote, repo, still_missing).await? {
+            incoming.insert(path, bytes);
+        }
+        return Ok(incoming);
+    }
+
+    let mut incoming = RepoSnapshot::new();
+    for (path, bytes) in fetch_blobs_concurrent(remote, repo, preview_entries).await? {
+        incoming.insert(path, bytes);
+    }
+    Ok(incoming)
+}
+
+async fn fetch_snapshot_blobs<R: Remote>(
+    remote: &R,
+    repo: &RepoRef,
+    commit_sha: &str,
+    missing: Vec<(String, String)>,
+) -> Result<BTreeMap<String, Vec<u8>>, SyncError> {
+    if missing.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut fetched = BTreeMap::new();
+    let mut still_missing = missing;
+
+    if still_missing.len() >= ARCHIVE_BLOB_THRESHOLD
+        && let Some(mut archive) = remote.get_archive(repo, commit_sha).await?
+    {
+        let mut remainder = Vec::new();
+        for (path, sha) in still_missing {
+            if let Some(bytes) = archive.remove(&path) {
+                fetched.insert(path, bytes);
+            } else {
+                remainder.push((path, sha));
+            }
+        }
+        still_missing = remainder;
+    }
+
+    for (path, bytes) in fetch_blobs_concurrent(remote, repo, still_missing).await? {
+        fetched.insert(path, bytes);
+    }
+    Ok(fetched)
+}
+
+async fn fetch_blobs_concurrent<R: Remote>(
+    remote: &R,
+    repo: &RepoRef,
+    items: Vec<(String, String)>,
+) -> Result<Vec<(String, Vec<u8>)>, SyncError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    stream::iter(items)
+        .map(|(path, blob_sha)| async move {
+            let bytes = remote.get_blob(repo, &blob_sha).await?;
+            Ok::<_, SyncError>((path, bytes))
+        })
+        .buffer_unordered(BLOB_FETCH_CONCURRENCY)
+        .try_collect()
+        .await
 }
 
 /// Creates a new private repository named `name`, links `store` to it, and pushes the initial backup snapshot.
@@ -483,7 +604,7 @@ pub async fn pull_restore_selected<R: Remote>(
 
     let mut incoming = RepoSnapshot::new();
     let mut next_tree = BTreeMap::new();
-    let mut blobs_downloaded = 0usize;
+    let mut missing = Vec::new();
 
     for (path, blob_sha) in &remote_tree.entries {
         if !is_synced_path(path) {
@@ -499,22 +620,36 @@ pub async fn pull_restore_selected<R: Remote>(
                     .cloned()
             });
 
-        let bytes = match cached {
-            Some(bytes) => bytes,
-            None => {
-                blobs_downloaded += 1;
-                remote.get_blob(&repo, blob_sha).await?
+        match cached {
+            Some(bytes) => {
+                let hash = content_hash(&bytes);
+                next_tree.insert(
+                    path.clone(),
+                    TreeEntry {
+                        blob_sha: blob_sha.clone(),
+                        content_hash: hash,
+                    },
+                );
+                incoming.insert(path.clone(), bytes);
             }
-        };
-        let hash = content_hash(&bytes);
-        next_tree.insert(
-            path.clone(),
-            TreeEntry {
-                blob_sha: blob_sha.clone(),
-                content_hash: hash,
-            },
-        );
-        incoming.insert(path.clone(), bytes);
+            None => missing.push((path.clone(), blob_sha.clone())),
+        }
+    }
+
+    let blobs_downloaded = missing.len();
+    let fetched = fetch_snapshot_blobs(remote, &repo, &commit_sha, missing).await?;
+    for (path, bytes) in fetched {
+        if let Some(blob_sha) = remote_tree.entries.get(&path) {
+            let hash = content_hash(&bytes);
+            next_tree.insert(
+                path.clone(),
+                TreeEntry {
+                    blob_sha: blob_sha.clone(),
+                    content_hash: hash,
+                },
+            );
+            incoming.insert(path, bytes);
+        }
     }
 
     let report = format::import_selected(store, &incoming, mode, selection)?;
@@ -664,7 +799,7 @@ async fn sync_once<R: Remote>(
     // Case 4: diverged! Both local and remote changed since `state.remote_head_sha`.
     let remote_tree = remote.get_tree(&repo, &remote_commit_sha).await?;
     let mut remote_snap = RepoSnapshot::new();
-    let mut blobs_downloaded = 0usize;
+    let mut missing_remote = Vec::new();
 
     for (path, blob_sha) in &remote_tree.entries {
         if !is_synced_path(path) {
@@ -679,14 +814,16 @@ async fn sync_once<R: Remote>(
                     .filter(|bytes| content_hash(bytes) == prev.content_hash)
                     .cloned()
             });
-        let bytes = match cached {
-            Some(bytes) => bytes,
-            None => {
-                blobs_downloaded += 1;
-                remote.get_blob(&repo, blob_sha).await?
+        match cached {
+            Some(bytes) => {
+                remote_snap.insert(path.clone(), bytes);
             }
-        };
-        remote_snap.insert(path.clone(), bytes);
+            None => missing_remote.push((path.clone(), blob_sha.clone())),
+        }
+    }
+    let mut blobs_downloaded = missing_remote.len();
+    for (path, bytes) in fetch_snapshot_blobs(remote, &repo, &remote_commit_sha, missing_remote).await? {
+        remote_snap.insert(path, bytes);
     }
 
     // Validate remote before merging so broken human edits surface immediately without touching SQLite.
@@ -694,6 +831,7 @@ async fn sync_once<R: Remote>(
 
     // Lazily reconstruct common-ancestor `base_snap`: only fetch a base blob when BOTH sides diverged from it.
     let mut base_snap = RepoSnapshot::new();
+    let mut missing_base = Vec::new();
     for (path, prev_entry) in &prev_tree {
         if let Some(lb) = local_snap.get(path)
             && content_hash(lb) == prev_entry.content_hash
@@ -707,9 +845,11 @@ async fn sync_once<R: Remote>(
             base_snap.insert(path.clone(), rb.clone());
             continue;
         }
-        blobs_downloaded += 1;
-        let bytes = remote.get_blob(&repo, &prev_entry.blob_sha).await?;
-        base_snap.insert(path.clone(), bytes);
+        missing_base.push((path.clone(), prev_entry.blob_sha.clone()));
+    }
+    blobs_downloaded += missing_base.len();
+    for (path, bytes) in fetch_blobs_concurrent(remote, &repo, missing_base).await? {
+        base_snap.insert(path, bytes);
     }
 
     let merge = merge::three_way_merge(&base_snap, &local_snap, &remote_snap)?;
@@ -855,7 +995,7 @@ fn is_boilerplate_path(path: &str) -> bool {
     )
 }
 
-fn is_synced_path(path: &str) -> bool {
+pub(crate) fn is_synced_path(path: &str) -> bool {
     matches!(path, "README.md" | "gliide.json" | "bank.json" | "settings.json")
         || path.starts_with("masters/")
         || path.starts_with("stories/")
@@ -865,6 +1005,14 @@ fn is_synced_path(path: &str) -> bool {
         || path.starts_with("practice/")
         || path.starts_with("digs/")
         || path.starts_with("revisions/")
+}
+
+/// Files needed to render and validate the Backup preview manifest (plus human-editable prose).
+fn is_preview_path(path: &str) -> bool {
+    matches!(path, "gliide.json" | "bank.json" | "settings.json")
+        || path.starts_with("masters/")
+        || path.starts_with("stories/")
+        || path.starts_with("applications/")
 }
 
 fn now_rfc3339() -> String {
