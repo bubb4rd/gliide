@@ -105,9 +105,9 @@ Once Windows v1 is shipping and stable, bring the three macOS-only OS integratio
 
 Split M7 in `ARCHITECTURE.md` so Windows ships independently of iOS:
 
-| Step | Work | Done when |
-|---|---|---|
-| **W1: Compiles & passes tests on Windows** | Fix `cli.rs` (`find`, `path_with`, `CREATE_NO_WINDOW`, `.cmd` handling), `state.rs` (`default_settings` via `dirs`), `export.rs` filename sanitization, cross-platform `resume-llm` fake-binary tests, add `windows-latest` to `ci.yml` | Green `ci.yml` on both `macos-latest` and `windows-latest` |
-| **W2: Native Windows UI polish** | `platform.ts` helper, `Ctrl+` shortcut badges, `e.metaKey` audit, Windows titlebar & sidebar spacing, OS-neutral copy, clean hiding of macOS-only controls | Full walkthrough (import -> job -> tailor -> export PDF -> applications -> interview prep) on Windows 11 with zero layout glitches or macOS strings |
-| **W3: Packaging, signing & updater** | NSIS installer config, `agy -p` length check/testing on Windows, GitHub Actions release workflow building macOS + Windows + merged `latest.json`, code signing | Fresh install on Windows 11 from `.exe`, auto-update from `vX.Y.Z` to `vX.Y.Z+1`, verified with `claude` / `codex` / `agy` |
-| **W4: Platform parity (P1)** | Windows Toast notifications, Task Scheduler `--pull-feed`, optional Mica, spoken practice evaluation | Notifications and background feed pull work natively on Windows |
+| Step | Status | Work | Done when |
+|---|---|---|---|
+| **W1: Compiles & passes tests on Windows** | Done | Fix `cli.rs` (`find`, `path_with`, `CREATE_NO_WINDOW`, `.cmd` handling), `state.rs` (`default_settings` via `dirs`), `export.rs` filename sanitization, cross-platform `resume-llm` fake-binary tests, add `windows-latest` to `ci.yml` | Green `ci.yml` on both `macos-latest` and `windows-latest` |
+| **W2: Native Windows UI polish** | Done | `platform.ts` helper, `Ctrl+` shortcut badges, `e.metaKey` audit, Windows titlebar & sidebar spacing (`window.rs` + `data-platform`), OS-neutral copy, clean hiding of macOS-only controls | Full walkthrough (import -> job -> tailor -> export PDF -> applications -> interview prep) on Windows 11 with zero layout glitches or macOS strings |
+| **W3: Packaging, signing & updater** | Implemented (pending CI & Windows smoke test) | NSIS `currentUser` installer config, `agy -p` Windows 8 KB / 32 KB pre-flight guard (`antigravity.rs`), `.github/workflows/release-windows.yml`, multi-platform `app/scripts/merge-latest-json.mjs`, updated `RELEASING.md` | Fresh install on Windows 11 from `.exe`, auto-update from `vX.Y.Z` to `vX.Y.Z+1`, verified with `claude` / `codex` / `agy` |
+| **W4: Platform parity (P1)** | Planned | Windows Toast notifications, Task Scheduler `--pull-feed`, optional Mica, spoken practice evaluation | Notifications and background feed pull work natively on Windows |

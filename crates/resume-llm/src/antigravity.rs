@@ -3,6 +3,7 @@
 //! permission mode), no slash commands. It takes no system prompt, so the instructions open the prompt; and it reads
 //! no prompt from stdin, so the prompt is an argument.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -67,21 +68,26 @@ impl Turn for AntigravityCli {
     async fn turn(&self, call: Call<'_>, schema: &Schema) -> Result<(Reply, Attempt), LlmError> {
         cli::working_dir(AGENT, &self.cwd)?;
         let model = call.model.unwrap_or(&self.model);
+        let prompt_text = prompt(call.system, call.input);
+        let schema_json = gemini_schema(schema);
+        let args = [
+            "-p",
+            prompt_text.as_str(),
+            "--output-format",
+            "json",
+            "--json-schema",
+            schema_json.as_str(),
+            "--disable-slash-commands",
+            "--settings",
+            DENY_ALL,
+            "--model",
+            model,
+        ];
+        #[cfg(windows)]
+        check_windows_cmdline_limit(&self.bin, args.iter().map(OsStr::new))?;
+
         let mut cmd = Command::new(&self.bin);
-        cmd.arg("-p")
-            .arg(prompt(call.system, call.input))
-            .args([
-                "--output-format",
-                "json",
-                "--json-schema",
-                &gemini_schema(schema),
-                "--disable-slash-commands",
-                "--settings",
-                DENY_ALL,
-                "--model",
-                model,
-            ])
-            .current_dir(&self.cwd);
+        cmd.args(args).current_dir(&self.cwd);
         let (out, latency_ms) = cli::run(AGENT, &self.bin, cmd, None, self.timeout).await?;
 
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -154,6 +160,59 @@ impl Llm for AntigravityCli {
     async fn structured(&self, call: Call<'_>, schema: &Schema) -> Result<Structured, LlmError> {
         with_repair(self, call, schema).await
     }
+}
+
+/// Pre-flight Windows command-line length check for `agy -p`.
+///
+/// `agy` takes the entire prompt and JSON schema as CLI arguments rather than on stdin. On Windows, native `.exe`
+/// binaries and unwrapped npm shims (`node <script.js>`) are capped at `CreateProcessW`'s 32,767 UTF-16 code units,
+/// while unresolved `.cmd`/`.bat` shims go through `cmd.exe` and are capped at 8,191 characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_windows_cmdline_limit<'a>(
+    bin: &Path,
+    args: impl IntoIterator<Item = &'a OsStr>,
+) -> Result<(), LlmError> {
+    let args: Vec<&'a OsStr> = args.into_iter().collect();
+    if let Some((node, script)) = cli::resolve_npm_shim(bin) {
+        let len = cli::windows_cmdline_utf16_len(
+            node.as_os_str(),
+            std::iter::once(script.as_os_str()).chain(args),
+        );
+        if len > cli::WINDOWS_CMDLINE_LIMIT {
+            return Err(LlmError::Agent {
+                agent: AGENT,
+                message: format!(
+                    "prompt is too long for Antigravity on Windows ({len} UTF-16 chars; Windows limits command lines to {}). Switch this role to Claude Code or Codex in Settings for large prompts.",
+                    cli::WINDOWS_CMDLINE_LIMIT
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    let is_shim = cli::is_batch_script(bin);
+    let limit = if is_shim {
+        cli::WINDOWS_CMD_SHIM_LIMIT
+    } else {
+        cli::WINDOWS_CMDLINE_LIMIT
+    };
+    let len = cli::windows_cmdline_utf16_len(bin.as_os_str(), args);
+    if len > limit {
+        let message = if is_shim {
+            format!(
+                "prompt is too long for Antigravity on Windows via a .cmd/.bat shim ({len} UTF-16 chars; cmd.exe limits command lines to {limit}). Install a native agy.exe or switch this role to Claude Code or Codex in Settings."
+            )
+        } else {
+            format!(
+                "prompt is too long for Antigravity on Windows ({len} UTF-16 chars; Windows limits command lines to {limit}). Switch this role to Claude Code or Codex in Settings for large prompts."
+            )
+        };
+        return Err(LlmError::Agent {
+            agent: AGENT,
+            message,
+        });
+    }
+    Ok(())
 }
 
 /// The instructions, then the input: the prompt `agy` gets in place of a system prompt.
@@ -313,5 +372,63 @@ mod tests {
                 name,
             );
         }
+    }
+
+    #[test]
+    fn windows_cmdline_guard_allows_normal_prompt_and_rejects_oversized_exe() {
+        let bin = Path::new("C:\\Users\\dev\\.local\\bin\\agy.exe");
+        let small = "hello world";
+        assert!(check_windows_cmdline_limit(bin, [OsStr::new("-p"), OsStr::new(small)]).is_ok());
+
+        let huge = "x".repeat(cli::WINDOWS_CMDLINE_LIMIT);
+        let err = check_windows_cmdline_limit(bin, [OsStr::new("-p"), OsStr::new(&huge)])
+            .expect_err("oversized prompt should fail pre-flight guard");
+        match err {
+            LlmError::Agent { agent, message } => {
+                assert_eq!(agent, AgentKind::Antigravity);
+                assert!(message.contains("32767"), "{message}");
+                assert!(message.contains("Claude Code or Codex"), "{message}");
+            }
+            other => panic!("expected LlmError::Agent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn windows_cmdline_guard_enforces_cmd_shim_limit_unless_unwrapped() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // An unresolved .cmd wrapper hits cmd.exe's 8,191-character limit.
+        let opaque_shim = dir.path().join("agy.cmd");
+        std::fs::write(&opaque_shim, "@echo off\r\nC:\\custom\\agy.exe %*\r\n").unwrap();
+        let medium = "m".repeat(10_000);
+        let err = check_windows_cmdline_limit(&opaque_shim, [OsStr::new("-p"), OsStr::new(&medium)])
+            .expect_err("10 KB prompt through unresolved .cmd shim should exceed 8,191 limit");
+        match err {
+            LlmError::Agent { agent, message } => {
+                assert_eq!(agent, AgentKind::Antigravity);
+                assert!(message.contains("8191"), "{message}");
+                assert!(message.contains(".cmd/.bat"), "{message}");
+            }
+            other => panic!("expected LlmError::Agent, got {other:?}"),
+        }
+
+        // An npm .cmd shim that unwraps to `node <script.js>` bypasses cmd.exe and gets 32,767 chars.
+        let script = dir.path().join("node_modules").join("agy").join("cli.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "// agy\n").unwrap();
+        let npm_shim = dir.path().join("agy-npm.cmd");
+        std::fs::write(
+            &npm_shim,
+            "@ECHO off\r\n\"%_prog%\" \"%dp0%\\node_modules\\agy\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+        assert!(
+            check_windows_cmdline_limit(&npm_shim, [OsStr::new("-p"), OsStr::new(&medium)]).is_ok()
+        );
+
+        let huge = "m".repeat(cli::WINDOWS_CMDLINE_LIMIT);
+        let err = check_windows_cmdline_limit(&npm_shim, [OsStr::new("-p"), OsStr::new(&huge)])
+            .expect_err("32 KB+ prompt even on unwrapped npm shim should fail");
+        assert!(matches!(err, LlmError::Agent { agent: AgentKind::Antigravity, .. }));
     }
 }
