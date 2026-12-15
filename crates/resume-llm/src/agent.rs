@@ -1,9 +1,11 @@
 //! The agents gliide runs, and one [`Llm`] over whichever the user chose.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::process::Command;
 
 use crate::{AntigravityCli, Call, ClaudeCli, CodexCli, Llm, LlmError, Schema, Structured, cli};
 
@@ -47,10 +49,19 @@ impl AgentKind {
         }
     }
 
-    /// Its binary: the usual install locations (`~/.local/bin`, `~/.claude/local`, Homebrew, `/usr/local/bin`, then
-    /// nvm's Node versions, newest first), else whatever a login shell finds.
+    /// Its binary: the usual install locations on this OS, else whatever the login shell or `where.exe` finds.
     pub async fn find(self) -> Option<PathBuf> {
         cli::find(self.bin()).await
+    }
+
+    /// A [`Command`] for running `bin` headless: unwraps npm `.cmd` shims and sets `CREATE_NO_WINDOW` on Windows.
+    pub fn command(bin: &Path) -> Command {
+        cli::command(bin)
+    }
+
+    /// `PATH` with `bin`'s folder first, so an nvm install's `node` resolves.
+    pub fn path_with(bin: &Path) -> OsString {
+        cli::path_with(bin)
     }
 }
 

@@ -1,5 +1,4 @@
 //! `ClaudeCli` against a fake `claude` (`fake::Fake`).
-#![cfg(unix)]
 
 mod fake;
 

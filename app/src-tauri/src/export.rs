@@ -14,7 +14,7 @@ use resume_store::{
 use resume_tailor::Tailored;
 
 use crate::cover;
-use crate::dto::{ApplicationRow, Exported, StatusSet};
+use crate::dto::{ApplicationRow, Exported, MasterExported, StatusSet};
 use crate::error::{AppError, Result};
 use crate::review::{Last, Review};
 use crate::state::{App, lock};
@@ -133,6 +133,52 @@ pub fn export_cover(app: &App, review: &str) -> Result<Exported> {
     store.put_application(&a)?;
     drop(store);
     recorded(app, r, a, &path, None)
+}
+
+/// Exports a master resume directly to PDF in the export folder without tailoring to a job posting, checking its page
+/// limit and verifying that the exported PDF's text layer reads back cleanly.
+pub fn export_master_pdf(app: &App, master_id: &str) -> Result<MasterExported> {
+    let (bank, master) = {
+        let store = lock(&app.store);
+        let (_, bank) = store.bank()?.ok_or_else(AppError::no_bank)?;
+        let (_, master) = store
+            .master(master_id)?
+            .ok_or_else(|| AppError::missing("This master was deleted"))?;
+        (bank, master)
+    };
+    let resolved = resume_core::resolve(&bank, &master)?;
+    let json = serde_json::to_string(&resolved)?;
+    let (pages, pdf) = app.with_renderer(&master, |renderer| {
+        let rendered = renderer.render(&json, false)?;
+        Ok((rendered.metrics.pages, rendered.pdf()?))
+    })?;
+    if pages > master.page_limit {
+        return Err(AppError::other(format!(
+            "Over {} page{}: trim an entry or bullet first",
+            master.page_limit,
+            if master.page_limit == 1 { "" } else { "s" }
+        )));
+    }
+    let dir = PathBuf::from(app.settings().export_dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let surname = bank.name.split_whitespace().last().unwrap_or("resume");
+    let track = non_empty(&master.title).unwrap_or(&master.id);
+    let stem = format!("{}_{}_resume", slug(track), slug(surname));
+    let path = free_path(&dir, &stem);
+    std::fs::write(&path, pdf)?;
+    let ats_readable = pdf_text(&path).is_some();
+
+    Ok(MasterExported {
+        file_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.display().to_string(),
+        pages,
+        page_limit: master.page_limit,
+        ats_readable,
+    })
 }
 
 /// `<company>_<short_role>_<surname>_<kind>`, the file name for an export.

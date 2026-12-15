@@ -966,6 +966,343 @@ pub enum EntryEdit {
     },
 }
 
+/// A bank section's kind (`resume_core::bank::SectionKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum SectionKindDto {
+    Summary,
+    Experience,
+    Projects,
+    Education,
+    Skills,
+    Certifications,
+    Custom,
+}
+
+impl From<SectionKindDto> for resume_core::bank::SectionKind {
+    fn from(k: SectionKindDto) -> Self {
+        match k {
+            SectionKindDto::Summary => Self::Summary,
+            SectionKindDto::Experience => Self::Experience,
+            SectionKindDto::Projects => Self::Projects,
+            SectionKindDto::Education => Self::Education,
+            SectionKindDto::Skills => Self::Skills,
+            SectionKindDto::Certifications => Self::Certifications,
+            SectionKindDto::Custom => Self::Custom,
+        }
+    }
+}
+
+/// One item of the bank's contact line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ContactItem {
+    pub text: String,
+    pub url: String,
+}
+
+/// Whole-bank edits outside a single entry's editor (sections, skills lines, summary, contact).
+#[derive(Debug, Clone, PartialEq, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[ts(export)]
+pub enum BankEdit {
+    AddSection {
+        section_kind: SectionKindDto,
+        title: String,
+    },
+    AddSkills {
+        group: Option<String>,
+        section: Option<String>,
+        label: Option<String>,
+        items: Vec<String>,
+    },
+    RemoveSkills {
+        group: String,
+        items: Vec<String>,
+    },
+    SetSummary {
+        text: String,
+    },
+    UpsertContact {
+        items: Vec<ContactItem>,
+    },
+    RemoveContact {
+        query: String,
+    },
+}
+
+/// A bullet selection on a master resume (`variant` null: the bullet's main text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MasterBulletPick {
+    pub id: String,
+    pub variant: Option<u32>,
+}
+
+/// Direct edits to a master resume's selection and order (without tailoring to a job posting).
+#[derive(Debug, Clone, PartialEq, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[ts(export)]
+pub enum MasterEdit {
+    IncludeSection {
+        section: String,
+        after_section: Option<String>,
+    },
+    ExcludeSection {
+        section: String,
+    },
+    IncludeEntry {
+        entry: String,
+        bullets: Option<Vec<MasterBulletPick>>,
+        after_section: Option<String>,
+        after_entry: Option<String>,
+    },
+    ExcludeEntry {
+        entry: String,
+    },
+    SetEntryBullets {
+        entry: String,
+        bullets: Vec<MasterBulletPick>,
+    },
+    IncludeBullet {
+        bullet: String,
+        variant: Option<u32>,
+    },
+    ExcludeBullet {
+        bullet: String,
+    },
+    SetSkills {
+        group: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+        after_section: Option<String>,
+    },
+    ReorderSections {
+        order: Vec<String>,
+    },
+    ReorderEntries {
+        section: String,
+        order: Vec<String>,
+    },
+}
+
+/// A master resume rendered as SVG pages for live preview without a job posting.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MasterPreview {
+    pub master_id: String,
+    pub title: String,
+    pub template: String,
+    pub pages: Vec<String>,
+    pub page_count: u32,
+    pub page_limit: u32,
+}
+
+/// A master resume exported directly to PDF without a job posting.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MasterExported {
+    /// Absolute path of the PDF.
+    pub path: String,
+    /// `software_engineering_doe_resume.pdf`.
+    pub file_name: String,
+    pub pages: u32,
+    pub page_limit: u32,
+    /// Whether the exported PDF's text layer read back cleanly.
+    pub ats_readable: bool,
+}
+
+// ── Home chat ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// What kind of item a composer `@` mention or `"` quote points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum HomeMentionKind {
+    Master,
+    Section,
+    Entry,
+    Bullet,
+    Skill,
+    Application,
+    Story,
+}
+
+/// One `@` mention or `"` quote chip attached to a Home chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeMention {
+    pub kind: HomeMentionKind,
+    pub id: String,
+    pub label: String,
+}
+
+/// One Home chat thread row for the sidebar list and `⌘K` search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeThreadRow {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub turn_count: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// The app domain an action card modifies (for icon, badge, and grouping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum HomeActionDomain {
+    Bank,
+    Master,
+    Jobs,
+    Stories,
+    Navigation,
+}
+
+/// Lifecycle state of one proposed action card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum HomeActionState {
+    Pending,
+    Accepted,
+    Rejected,
+    Undone,
+}
+
+/// Visual polarity of a diff/preview line on an action card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum HomeDiffKind {
+    Add,
+    Remove,
+    Context,
+}
+
+/// One preview line shown inside an `ActionCard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeDiffLine {
+    pub kind: HomeDiffKind,
+    pub label: String,
+    pub text: String,
+}
+
+/// Inline edits the user makes via `Tweak [T]` on a pending action card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeActionPatch {
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub place: Option<String>,
+    pub dates: Option<String>,
+    pub url: Option<String>,
+    pub text: Option<String>,
+    pub items: Option<Vec<String>>,
+    pub remove_items: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+}
+
+/// One reviewable proposal card inside a Home chat turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeActionCard {
+    pub id: String,
+    /// 1-based display number within the turn (`1`, `2`, …).
+    pub index: u32,
+    pub domain: HomeActionDomain,
+    /// e.g. `"Experience › Certifications (New section)"` or `"Resumes › Software Engineering"`.
+    pub breadcrumb: String,
+    /// Short title of the proposed action (e.g. `"Add AWS Certified Solutions Architect – Associate"`).
+    pub title: String,
+    pub why: String,
+    pub state: HomeActionState,
+    /// True when the card is a deletion/removal action (`−` emphasis).
+    pub destructive: bool,
+    /// Card IDs within this turn that must be accepted before this card.
+    pub depends_on: Vec<String>,
+    pub lines: Vec<HomeDiffLine>,
+    /// Whether `Tweak [T]` is available on this card while pending.
+    pub tweakable: bool,
+    /// Current editable fields for inline `Tweak [T]` (empty/unused fields omitted).
+    pub editable: Option<HomeActionPatch>,
+    /// True when the card has a stored undo snapshot and can be undone.
+    pub undoable: bool,
+    /// Optional route to open (e.g. for `ui.navigate`, `job.add`, or after accepting).
+    pub route: Option<String>,
+    /// Optional status note after accepting (e.g. exported PDF filename).
+    pub result_note: Option<String>,
+}
+
+/// A part of the user's request the agent or Rust validator skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeSkipped {
+    pub what: String,
+    pub why: String,
+}
+
+/// Live Typst Desk preview rendered when a turn touches a master resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomePreviewSnapshot {
+    pub master_id: String,
+    pub title: String,
+    pub template: String,
+    pub pages: Vec<String>,
+    pub page_count: u32,
+    pub page_limit: u32,
+    pub overflows: bool,
+    /// True while showing unaccepted draft changes; false once showing the saved master.
+    pub draft: bool,
+}
+
+/// One user ask + assistant reply turn in a Home chat thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeTurnView {
+    pub id: String,
+    pub seq: u32,
+    pub ask: String,
+    pub mentions: Vec<HomeMention>,
+    pub agent: String,
+    pub model: String,
+    #[ts(type = "number")]
+    pub latency_ms: u64,
+    pub reply: String,
+    pub cards: Vec<HomeActionCard>,
+    pub skipped: Vec<HomeSkipped>,
+    pub questions: Vec<String>,
+    pub preview_master_id: Option<String>,
+    pub created_at: String,
+}
+
+/// Full open Home thread: metadata, all turns oldest-first, and optional Desk preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeThreadView {
+    pub thread: HomeThreadRow,
+    pub turns: Vec<HomeTurnView>,
+    pub preview: Option<HomePreviewSnapshot>,
+}
+
 // ── Jobs ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /// A posting in Applications (as "Not sent" until it has an application) and the sidebar's Recent.
@@ -2531,6 +2868,8 @@ pub enum Feature {
     Rewrite,
     /// An ask in the review's chat (Instruct).
     Chat,
+    /// An ask in the Home workspace agent chat.
+    HomeChat,
     /// The whole letter, or a paragraph of it.
     CoverLetter,
     Import,
@@ -2547,12 +2886,13 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature, in declaration order (Settings → Agents sums a role's latency over its features).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Requirements,
         Self::FeedCheck,
         Self::Suggestions,
         Self::Rewrite,
         Self::Chat,
+        Self::HomeChat,
         Self::CoverLetter,
         Self::Import,
         Self::Invite,
@@ -2569,7 +2909,7 @@ impl Feature {
     pub const fn role(self) -> Role {
         match self {
             Self::Requirements | Self::FeedCheck | Self::Import | Self::Invite => Role::Read,
-            Self::Suggestions | Self::Rewrite | Self::Chat => Role::Tailor,
+            Self::Suggestions | Self::Rewrite | Self::Chat | Self::HomeChat => Role::Tailor,
             Self::CoverLetter => Role::Write,
             Self::Prep | Self::Practice | Self::Nudges | Self::Live | Self::Dig | Self::Debrief => {
                 Role::Coach

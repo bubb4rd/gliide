@@ -7,19 +7,20 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 use crate::dto::{
-    Accepted, AgentStatus, AppError, AppStatus, ApplicationRow, BenchEstimate, BenchPlan,
+    Accepted, AgentStatus, AppError, AppStatus, ApplicationRow, BankEdit, BenchEstimate, BenchPlan,
     BenchRunStatus, BenchmarkView, CoverPart, CoverView, CustomEdit, Debrief, DebriefView,
     Decision, DigAnswer, DigCapture, DigQuestions, EditTargets, EntryEdit, EntryView, Exported,
-    FeedSettingsDto, FeedSettingsView, FeedView, FolderPdf, FolderView, ImportChoices, ImportView,
+    FeedSettingsDto, FeedSettingsView, FeedView, FolderPdf, FolderView, HomeActionPatch,
+    HomeMention, HomeThreadRow, HomeThreadView, ImportChoices, ImportView,
     Instructed, JobRow, JobView, KeyDecision, Library, LiveRun, LiveSession, LiveTakenBack,
-    LogoRow, LogoSource, Nudge, Place,
+    LogoRow, LogoSource, MasterEdit, MasterExported, MasterPreview, Nudge, Place,
     PracticeTurn, PrepView, Progress, ReviewView, Rewritten, Round, RoundDraft, RoundsView,
     RouteLatency, SalaryRange, SearchCursor, SearchResults, SentView, Settings, StatusSet,
     StoriesView, StoryDraft, StoryView, UpdateStatus, UsageView,
 };
 use crate::state::{App, blocking};
 use crate::{
-    benchmark, cover, debrief, dig, entry, export, feed, folder as files, import, jobs,
+    benchmark, cover, debrief, dig, entry, export, feed, folder as files, home_chat, import, jobs,
     library as lib, live, logo, place, prep, review, rounds, settings, stories, update, usage,
 };
 
@@ -152,6 +153,136 @@ pub async fn set_master_options(
         lib::set_master_options(app, &master, &template, page_limit)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn edit_bank(app: St<'_>, edit: BankEdit) -> Res<Library> {
+    blocking(&app, move |app| lib::edit_bank(app, edit)).await
+}
+
+#[tauri::command]
+pub async fn create_master(
+    app: St<'_>,
+    title: String,
+    template: Option<String>,
+    page_limit: u32,
+    copy_from: Option<String>,
+) -> Res<Library> {
+    blocking(&app, move |app| {
+        lib::create_master(
+            app,
+            &title,
+            template.as_deref(),
+            page_limit,
+            copy_from.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn edit_master(app: St<'_>, master: String, edit: MasterEdit) -> Res<Library> {
+    blocking(&app, move |app| lib::edit_master(app, &master, edit)).await
+}
+
+#[tauri::command]
+pub async fn preview_master(app: St<'_>, master: String) -> Res<MasterPreview> {
+    blocking(&app, move |app| lib::preview_master(app, &master)).await
+}
+
+#[tauri::command]
+pub async fn export_master_pdf(app: St<'_>, master: String) -> Res<MasterExported> {
+    blocking(&app, move |app| export::export_master_pdf(app, &master)).await
+}
+
+// ── Home workspace agent chat ──
+
+#[tauri::command]
+pub async fn home_threads(app: St<'_>) -> Res<Vec<HomeThreadRow>> {
+    blocking(&app, home_chat::threads).await
+}
+
+#[tauri::command]
+pub async fn home_thread(app: St<'_>, thread: String) -> Res<HomeThreadView> {
+    blocking(&app, move |app| home_chat::open_thread(app, &thread)).await
+}
+
+#[tauri::command]
+pub async fn home_create_thread(app: St<'_>) -> Res<HomeThreadRow> {
+    blocking(&app, home_chat::create_thread).await
+}
+
+#[tauri::command]
+pub async fn home_rename_thread(
+    app: St<'_>,
+    thread: String,
+    title: String,
+) -> Res<HomeThreadRow> {
+    blocking(&app, move |app| {
+        home_chat::rename_thread(app, &thread, &title)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn home_pin_thread(app: St<'_>, thread: String, pinned: bool) -> Res<HomeThreadRow> {
+    blocking(&app, move |app| {
+        home_chat::pin_thread(app, &thread, pinned)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn home_delete_thread(app: St<'_>, thread: String) -> Res<Vec<HomeThreadRow>> {
+    blocking(&app, move |app| home_chat::delete_thread(app, &thread)).await
+}
+
+#[tauri::command]
+pub async fn home_search_threads(app: St<'_>, query: String) -> Res<Vec<HomeThreadRow>> {
+    blocking(&app, move |app| home_chat::search_threads(app, &query)).await
+}
+
+#[tauri::command]
+pub async fn home_send(
+    app: St<'_>,
+    thread: Option<String>,
+    message: String,
+    mentions: Vec<HomeMention>,
+) -> Res<HomeThreadView> {
+    home_chat::send(&app, thread, message, mentions).await
+}
+
+#[tauri::command]
+pub async fn home_accept(
+    app: St<'_>,
+    turn: String,
+    cards: Vec<String>,
+) -> Res<HomeThreadView> {
+    home_chat::accept(&app, &turn, cards).await
+}
+
+#[tauri::command]
+pub async fn home_reject(
+    app: St<'_>,
+    turn: String,
+    cards: Vec<String>,
+) -> Res<HomeThreadView> {
+    blocking(&app, move |app| home_chat::reject(app, &turn, &cards)).await
+}
+
+#[tauri::command]
+pub async fn home_tweak(
+    app: St<'_>,
+    turn: String,
+    card: String,
+    patch: HomeActionPatch,
+) -> Res<HomeThreadView> {
+    blocking(&app, move |app| home_chat::tweak(app, &turn, &card, patch)).await
+}
+
+#[tauri::command]
+pub async fn home_undo(app: St<'_>, turn: String, cards: Vec<String>) -> Res<HomeThreadView> {
+    blocking(&app, move |app| home_chat::undo(app, &turn, &cards)).await
 }
 
 // ── The export folder ──

@@ -1,0 +1,114 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "reply", "actions", "skipped", "questions"],
+  "properties": {
+    "title": { "type": "string", "maxLength": 70 },
+    "reply": { "type": "string", "minLength": 1, "maxLength": 420 },
+    "actions": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "why",
+          "target_id",
+          "secondary_id",
+          "after_id",
+          "op",
+          "title",
+          "subtitle",
+          "place",
+          "dates",
+          "url",
+          "text",
+          "items",
+          "remove_items",
+          "tags",
+          "number",
+          "situation",
+          "task",
+          "action",
+          "result"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "bank.add_section",
+              "bank.add_entry",
+              "bank.edit_entry",
+              "bank.add_bullet",
+              "bank.edit_bullet",
+              "bank.add_variant",
+              "bank.add_fact",
+              "bank.add_skills",
+              "bank.remove_skills",
+              "bank.set_summary",
+              "bank.edit_contact",
+              "master.create",
+              "master.set_visibility",
+              "master.set_options",
+              "master.export_pdf",
+              "job.add",
+              "app.update",
+              "round.save",
+              "story.save",
+              "ui.navigate"
+            ]
+          },
+          "why": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "target_id": { "type": "string", "maxLength": 80 },
+          "secondary_id": { "type": "string", "maxLength": 80 },
+          "after_id": { "type": "string", "maxLength": 80 },
+          "op": { "type": "string", "maxLength": 32 },
+          "title": { "type": "string", "maxLength": 160 },
+          "subtitle": { "type": "string", "maxLength": 160 },
+          "place": { "type": "string", "maxLength": 240 },
+          "dates": { "type": "string", "maxLength": 80 },
+          "url": { "type": "string", "maxLength": 400 },
+          "text": { "type": "string", "maxLength": 2400 },
+          "items": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "minLength": 1, "maxLength": 320 }
+          },
+          "remove_items": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 12,
+            "items": { "type": "string", "minLength": 1, "maxLength": 60 }
+          },
+          "number": { "type": ["integer", "null"], "minimum": 0, "maximum": 600 },
+          "situation": { "type": "string", "maxLength": 600 },
+          "task": { "type": "string", "maxLength": 600 },
+          "action": { "type": "string", "maxLength": 900 },
+          "result": { "type": "string", "maxLength": 600 }
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["what", "why"],
+        "properties": {
+          "what": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "why": { "type": "string", "minLength": 1, "maxLength": 140 }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "maxItems": 3,
+      "items": { "type": "string", "minLength": 1, "maxLength": 140 }
+    }
+  }
+}

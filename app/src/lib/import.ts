@@ -8,15 +8,17 @@ import { appError } from "$lib/api";
 import { toast } from "$lib/ui";
 
 /** What import reads: PDF, Word, Markdown, text, or a gliide v1 JSON. */
-const EXTENSIONS = ["pdf", "docx", "md", "markdown", "txt", "json"];
+export const RESUME_EXTENSIONS = ["pdf", "docx", "md", "markdown", "txt", "json"];
+const EXTENSIONS = RESUME_EXTENSIONS;
 export const RESUME_FORMATS = "PDF, Word, Markdown or text";
 
 /** Opens the import review for `path`, which goes to `back` once it's added or discarded (Experience without one). */
-async function review(path: string, back?: string | null) {
+export async function openResumeFile(path: string, back?: string | null) {
   const query = new URLSearchParams({ file: path });
   if (back) query.set("back", back);
   await goto(`/bank/import?${query}`);
 }
+const review = openResumeFile;
 
 /** Asks for a resume and opens its import review. */
 export async function chooseResume(defaultPath?: string, back?: string | null) {

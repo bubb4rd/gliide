@@ -323,7 +323,7 @@
   const onward = $derived.by(() => {
     if (step === "welcome") return { label: "Get started", primary: true };
     if (step === "resume" && !bank) return { label: "Skip for now", primary: false };
-    if (step === "ready") return { label: "Open the Overview", primary: true };
+    if (step === "ready") return { label: "Open Home", primary: true };
     return { label: "Continue", primary: true };
   });
 
@@ -599,7 +599,7 @@
           {:else if step === "look"}
             {@render intro(
               "Choose how it looks",
-              "The window changes as you choose. Settings → Appearance has this and the Overview’s backdrop.",
+              "The window changes as you choose. Settings → Appearance has this and Home’s backdrop.",
             )}
             <div class="field field--bare turn" style:--i="2">
               <span class="field__text">
@@ -617,7 +617,7 @@
           {:else}
             {@render intro(
               firstName ? `You’re set, ${firstName}` : "You’re set",
-              "Copy a job link or a posting, then press V on the Overview to see how well you fit.",
+              "Copy a job link or a posting, then press V on Home to see how well you fit.",
             )}
             <section class="group turn" style:--i="2" aria-labelledby="you-label">
               <h2 class="label" id="you-label">You</h2>
@@ -676,7 +676,7 @@
             {#if fs}
               <p class="note meta turn" style:--i="4">
                 {fs.enabled
-                  ? "The feed is pulling new postings; the ones that fit show up in New for you on the Overview."
+                  ? "The feed is pulling new postings; the ones that fit show up in Feed."
                   : "The feed is off. Turn it on in Settings → Feed."}
               </p>
             {/if}

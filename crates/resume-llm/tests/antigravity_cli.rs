@@ -1,5 +1,4 @@
 //! `AntigravityCli` against a fake `agy` (`fake::Fake`) printing `agy -p --output-format json` envelopes.
-#![cfg(unix)]
 
 mod fake;
 

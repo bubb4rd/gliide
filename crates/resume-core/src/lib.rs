@@ -3,6 +3,7 @@
 
 pub mod apply;
 pub mod bank;
+pub mod bank_ops;
 pub mod candidates;
 pub mod change;
 pub mod changes;
@@ -12,6 +13,7 @@ pub mod facts;
 pub mod feed;
 pub mod import;
 pub mod master;
+pub mod master_ops;
 pub mod matcher;
 pub mod migrate;
 pub mod posting;

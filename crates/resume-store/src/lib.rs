@@ -50,6 +50,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sent_template.sql"),
     include_str!("spoken.sql"),
     include_str!("live.sql"),
+    include_str!("chats.sql"),
 ];
 
 /// How long after a round ends its debrief is due (Up next, the Applications list); later, it's left be.
@@ -688,6 +689,37 @@ impl FeedState {
     }
 }
 
+/// A Home chat thread as stored (see `chats.sql`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatThreadRow {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub turn_count: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One turn in a Home chat thread as stored (see `chats.sql`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurnRow {
+    pub id: String,
+    pub thread_id: String,
+    pub seq: u32,
+    pub ask: String,
+    pub mentions_json: String,
+    pub agent: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub reply: String,
+    pub actions_json: String,
+    pub skipped_json: String,
+    pub questions_json: String,
+    pub preview_master_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// A feed job as stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedRow {
@@ -733,6 +765,12 @@ impl Store {
     /// An empty store in memory, for tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    /// Underlying SQLite connection, for workspace crates (such as `resume-sync`) that project or restore tables
+    /// transactionally without duplicating schema setup.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
@@ -802,6 +840,19 @@ impl Store {
             .optional()?;
         row.map(|(hash, json)| Ok((Rev(hash), from_json(&json)?)))
             .transpose()
+    }
+
+    /// The bank at revision `rev`, current or not.
+    pub fn bank_at(&self, rev: &Rev) -> Result<Option<Bank>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM bank_revs WHERE hash = ?1",
+                [&rev.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| from_json(&j)).transpose()
     }
 
     /// When the current bank became current (RFC 3339).
@@ -876,6 +927,15 @@ impl Store {
             )
             .optional()?;
         json.map(|j| from_json(&j)).transpose()
+    }
+
+    /// Removes master `id` and its revisions when no analysis references it (used to undo a freshly created master).
+    pub fn delete_master(&self, id: &str) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM master_revs WHERE master_id = ?1", [id])?;
+        let n = tx.execute("DELETE FROM masters WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     /// When master `id`'s current revision became current (RFC 3339).
@@ -2704,6 +2764,278 @@ impl Store {
         Ok(())
     }
 
+    // Home chat threads and turns.
+
+    /// Every Home chat thread, pinned first, then newest updated first.
+    pub fn chat_threads(&self) -> Result<Vec<ChatThreadRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.title, t.pinned,
+                    (SELECT COUNT(*) FROM chat_turns c WHERE c.thread_id = t.id),
+                    t.created_at, t.updated_at
+             FROM chat_threads t
+             ORDER BY t.pinned DESC, t.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], chat_thread_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// One Home chat thread by id.
+    pub fn chat_thread(&self, id: &str) -> Result<Option<ChatThreadRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT t.id, t.title, t.pinned,
+                        (SELECT COUNT(*) FROM chat_turns c WHERE c.thread_id = t.id),
+                        t.created_at, t.updated_at
+                 FROM chat_threads t
+                 WHERE t.id = ?1",
+                [id],
+                chat_thread_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Creates a new Home chat thread (with `id` if non-empty, else a new UUID) and returns it.
+    pub fn create_chat_thread(
+        &self,
+        id: Option<&str>,
+        title: &str,
+    ) -> Result<ChatThreadRow, StoreError> {
+        let id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(new_id);
+        let at = now();
+        self.conn.execute(
+            "INSERT INTO chat_threads (id, title, pinned, created_at, updated_at)
+             VALUES (?1, ?2, 0, ?3, ?3)",
+            params![id, title, at],
+        )?;
+        Ok(ChatThreadRow {
+            id,
+            title: title.to_owned(),
+            pinned: false,
+            turn_count: 0,
+            created_at: at.clone(),
+            updated_at: at,
+        })
+    }
+
+    /// Renames a Home chat thread, refreshing `updated_at`.
+    pub fn rename_chat_thread(&self, id: &str, title: &str) -> Result<ChatThreadRow, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE chat_threads SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, title, now()],
+        )?;
+        if n == 0 {
+            return Err(not_found("chat thread", id));
+        }
+        self.chat_thread(id)?
+            .ok_or_else(|| not_found("chat thread", id))
+    }
+
+    /// Sets whether a Home chat thread is pinned.
+    pub fn pin_chat_thread(&self, id: &str, pinned: bool) -> Result<ChatThreadRow, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE chat_threads SET pinned = ?2 WHERE id = ?1",
+            params![id, i64::from(pinned)],
+        )?;
+        if n == 0 {
+            return Err(not_found("chat thread", id));
+        }
+        self.chat_thread(id)?
+            .ok_or_else(|| not_found("chat thread", id))
+    }
+
+    /// Deletes a Home chat thread and all of its turns (`ON DELETE CASCADE`).
+    pub fn delete_chat_thread(&self, id: &str) -> Result<bool, StoreError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM chat_threads WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+
+    /// Threads whose title or any turn's ask/reply matches `query` (case-insensitive substring), newest updated first.
+    pub fn search_chat_threads(&self, query: &str) -> Result<Vec<ChatThreadRow>, StoreError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.chat_threads();
+        }
+        let pattern = format!("%{}%", q.to_lowercase());
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.title, t.pinned,
+                    (SELECT COUNT(*) FROM chat_turns c WHERE c.thread_id = t.id),
+                    t.created_at, t.updated_at
+             FROM chat_threads t
+             WHERE lower(t.title) LIKE ?1
+                OR EXISTS (
+                    SELECT 1 FROM chat_turns c
+                    WHERE c.thread_id = t.id
+                      AND (lower(c.ask) LIKE ?1 OR lower(c.reply) LIKE ?1)
+                )
+             ORDER BY t.pinned DESC, t.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([pattern], chat_thread_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every turn of `thread_id`, oldest first (`seq` ascending).
+    pub fn chat_turns(&self, thread_id: &str) -> Result<Vec<ChatTurnRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_id, seq, ask, mentions_json, agent, model, latency_ms, reply,
+                    actions_json, skipped_json, questions_json, preview_master_id, created_at, updated_at
+             FROM chat_turns
+             WHERE thread_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([thread_id], chat_turn_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// One turn by id.
+    pub fn chat_turn(&self, turn_id: &str) -> Result<Option<ChatTurnRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, thread_id, seq, ask, mentions_json, agent, model, latency_ms, reply,
+                        actions_json, skipped_json, questions_json, preview_master_id, created_at, updated_at
+                 FROM chat_turns
+                 WHERE id = ?1",
+                [turn_id],
+                chat_turn_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Appends a turn to `thread_id`, assigning the next `seq` and updating the thread's `updated_at` (and `title`
+    /// when `new_title` is `Some`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_chat_turn(
+        &self,
+        thread_id: &str,
+        ask: &str,
+        mentions_json: &str,
+        agent: &str,
+        model: &str,
+        latency_ms: u64,
+        reply: &str,
+        actions_json: &str,
+        skipped_json: &str,
+        questions_json: &str,
+        preview_master_id: Option<&str>,
+        new_title: Option<&str>,
+    ) -> Result<ChatTurnRow, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM chat_threads WHERE id = ?1",
+                [thread_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(not_found("chat thread", thread_id));
+        }
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq) + 1, 0) FROM chat_turns WHERE thread_id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        let id = new_id();
+        let at = now();
+        tx.execute(
+            "INSERT INTO chat_turns
+                (id, thread_id, seq, ask, mentions_json, agent, model, latency_ms, reply,
+                 actions_json, skipped_json, questions_json, preview_master_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+            params![
+                id,
+                thread_id,
+                seq,
+                ask,
+                mentions_json,
+                agent,
+                model,
+                to_i64(latency_ms),
+                reply,
+                actions_json,
+                skipped_json,
+                questions_json,
+                preview_master_id,
+                at,
+            ],
+        )?;
+        if let Some(title) = new_title.map(str::trim).filter(|t| !t.is_empty()) {
+            tx.execute(
+                "UPDATE chat_threads SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                params![thread_id, title, at],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE chat_threads SET updated_at = ?2 WHERE id = ?1",
+                params![thread_id, at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ChatTurnRow {
+            id,
+            thread_id: thread_id.to_owned(),
+            seq: u32::try_from(seq).unwrap_or(0),
+            ask: ask.to_owned(),
+            mentions_json: mentions_json.to_owned(),
+            agent: agent.to_owned(),
+            model: model.to_owned(),
+            latency_ms,
+            reply: reply.to_owned(),
+            actions_json: actions_json.to_owned(),
+            skipped_json: skipped_json.to_owned(),
+            questions_json: questions_json.to_owned(),
+            preview_master_id: preview_master_id.map(str::to_owned),
+            created_at: at.clone(),
+            updated_at: at,
+        })
+    }
+
+    /// Updates a turn's `actions_json` (and optionally `preview_master_id`), bumping `updated_at` on turn and thread.
+    pub fn update_chat_turn_actions(
+        &self,
+        turn_id: &str,
+        actions_json: &str,
+        preview_master_id: Option<&str>,
+    ) -> Result<ChatTurnRow, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let thread_id: String = tx
+            .query_row(
+                "SELECT thread_id FROM chat_turns WHERE id = ?1",
+                [turn_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| not_found("chat turn", turn_id))?;
+        let at = now();
+        tx.execute(
+            "UPDATE chat_turns
+             SET actions_json = ?2, preview_master_id = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![turn_id, actions_json, preview_master_id, at],
+        )?;
+        tx.execute(
+            "UPDATE chat_threads SET updated_at = ?2 WHERE id = ?1",
+            params![thread_id, at],
+        )?;
+        tx.commit()?;
+        self.chat_turn(turn_id)?
+            .ok_or_else(|| not_found("chat turn", turn_id))
+    }
+
     // Settings.
 
     /// The setting under `key`, `None` when unset.
@@ -2922,6 +3254,41 @@ fn live_run_from_row(r: &Row) -> rusqlite::Result<LiveRunRow> {
         questions: r.get(5)?,
         asked: r.get(6)?,
         follows: r.get(7)?,
+    })
+}
+
+fn chat_thread_from_row(r: &Row) -> rusqlite::Result<ChatThreadRow> {
+    let pinned: i64 = r.get(2)?;
+    let turns: i64 = r.get(3)?;
+    Ok(ChatThreadRow {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        pinned: pinned != 0,
+        turn_count: u32::try_from(turns).unwrap_or(0),
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
+}
+
+fn chat_turn_from_row(r: &Row) -> rusqlite::Result<ChatTurnRow> {
+    let seq: i64 = r.get(2)?;
+    let latency_ms: i64 = r.get(7)?;
+    Ok(ChatTurnRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        seq: u32::try_from(seq).unwrap_or(0),
+        ask: r.get(3)?,
+        mentions_json: r.get(4)?,
+        agent: r.get(5)?,
+        model: r.get(6)?,
+        latency_ms: u64::try_from(latency_ms).unwrap_or(0),
+        reply: r.get(8)?,
+        actions_json: r.get(9)?,
+        skipped_json: r.get(10)?,
+        questions_json: r.get(11)?,
+        preview_master_id: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }
 

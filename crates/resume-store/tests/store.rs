@@ -743,7 +743,7 @@ fn migrating_to_covers_keeps_the_data() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1128,7 +1128,7 @@ fn migrating_to_rounds_keeps_the_applications() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1264,7 +1264,7 @@ fn migrating_to_practice_keeps_the_rounds() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1442,7 +1442,7 @@ fn migrating_to_stories_keeps_the_practice() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1677,7 +1677,7 @@ fn migrating_to_debriefs_keeps_the_rounds() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1868,7 +1868,7 @@ fn migrating_to_latency_keeps_the_usage() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1988,7 +1988,7 @@ fn migrating_to_bench_keeps_the_analyses() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2029,12 +2029,13 @@ fn migrating_to_sent_template_names_classic_serif_for_resumes_sent_before() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Back from version 19 to 18: live interviews' tables and the practice row's run gone.
-const BEFORE_LIVE: &str = "DROP INDEX practice_live; ALTER TABLE practice DROP COLUMN live_id;
+/// Back from version 20 to 18: chat threads/turns and live interviews' tables and the practice row's run gone.
+const BEFORE_LIVE: &str = "DROP TABLE chat_turns; DROP TABLE chat_threads;
+     DROP INDEX practice_live; ALTER TABLE practice DROP COLUMN live_id;
      DROP TABLE live_turns; DROP TABLE live_runs;";
 
 /// Practice from before live interviews (schema version 18) keeps its rows, read from no run.
@@ -2066,7 +2067,7 @@ fn migrating_to_live_keeps_the_practice() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
