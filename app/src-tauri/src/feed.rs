@@ -1493,6 +1493,8 @@ mod tests {
         drop(running);
         assert!(!lock(&window.feed).busy);
         assert!(matches!(claim(&closed), Ok(Claim::Got(_))));
+        drop(closed);
+        drop(window);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
