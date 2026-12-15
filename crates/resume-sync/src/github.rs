@@ -1,24 +1,33 @@
 //! GitHub REST + Git Data API client (`Remote` implementation) and OAuth Device Flow over `reqwest`.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use flate2::read::GzDecoder;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tar::Archive;
 
-use crate::SyncError;
+use crate::engine::is_synced_path;
 use crate::remote::{CommitMeta, GitHubUser, HeadCheck, Remote, RemoteTree, RepoInfo, RepoRef, TreeUpdate};
+use crate::{RepoSnapshot, SyncError};
 
 const DEFAULT_API_BASE: &str = "https://api.github.com";
 const DEFAULT_AUTH_BASE: &str = "https://github.com";
 const API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const API_VERSION: &str = "2022-11-28";
 const APP_USER_AGENT: &str = "gliide-sync";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// GitHub API client backed by a bearer token (OAuth Device Flow token or Fine-Grained PAT).
 #[derive(Clone, Debug)]
@@ -40,6 +49,7 @@ impl GitHubClient {
         token: impl Into<String>,
     ) -> Result<Self, SyncError> {
         let http = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| SyncError::Http(e.to_string()))?;
@@ -480,6 +490,96 @@ impl Remote for GitHubClient {
             committed_at,
         })
     }
+
+    async fn get_archive(
+        &self,
+        repo: &RepoRef,
+        commit_sha: &str,
+    ) -> Result<Option<RepoSnapshot>, SyncError> {
+        let url = format!(
+            "{}/repos/{}/{}/tarball/{commit_sha}",
+            self.api_base, repo.owner, repo.name
+        );
+        let resp = match self
+            .http
+            .get(&url)
+            .timeout(ARCHIVE_TIMEOUT)
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(API_VERSION_HEADER, API_VERSION)
+            .header(USER_AGENT, APP_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => return Ok(None),
+        };
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_ARCHIVE_BYTES
+        {
+            return Ok(None);
+        }
+        let mut resp = resp;
+        let mut compressed = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if compressed.len().saturating_add(chunk.len()) > MAX_ARCHIVE_BYTES {
+                        return Ok(None);
+                    }
+                    compressed.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(unpack_tarball_snapshot(&compressed))
+    }
+}
+
+fn unpack_tarball_snapshot(compressed: &[u8]) -> Option<RepoSnapshot> {
+    let decoder = GzDecoder::new(compressed);
+    let mut archive = Archive::new(decoder);
+    let entries = archive.entries().ok()?;
+    let mut snapshot = RepoSnapshot::new();
+    let mut total_bytes = 0usize;
+
+    for entry in entries {
+        let mut entry = entry.ok()?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let size = entry.size();
+        if size > MAX_ARCHIVE_ENTRY_BYTES {
+            return None;
+        }
+        let raw_path = entry.path().ok()?;
+        let normalized = raw_path.to_string_lossy().replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./");
+        // GitHub tarballs wrap every file under `<owner>-<repo>-<sha>/...`.
+        let Some((_, rel)) = trimmed.split_once('/') else {
+            continue;
+        };
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            || !is_synced_path(rel)
+        {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(size as usize);
+        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        entry.read_to_end(&mut bytes).ok()?;
+        snapshot.insert(rel.to_owned(), bytes);
+    }
+
+    Some(snapshot)
 }
 
 fn parse_repo_info(v: &Value) -> Result<RepoInfo, SyncError> {
@@ -497,6 +597,8 @@ fn parse_repo_info(v: &Value) -> Result<RepoInfo, SyncError> {
     let default_branch = v
         .get("default_branch")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("main")
         .to_owned();
     let private = v
@@ -537,7 +639,11 @@ fn map_error(status: StatusCode, headers: &reqwest::header::HeaderMap, body: &[u
         StatusCode::TOO_MANY_REQUESTS => SyncError::RateLimited {
             retry_after_secs: retry_after,
         },
-        StatusCode::FORBIDDEN if rate_remaining == Some("0") || retry_after.is_some() => {
+        StatusCode::FORBIDDEN
+            if rate_remaining == Some("0")
+                || retry_after.is_some()
+                || msg.to_ascii_lowercase().contains("rate limit") =>
+        {
             SyncError::RateLimited {
                 retry_after_secs: retry_after,
             }
@@ -579,6 +685,7 @@ pub async fn start_device_flow_at(
     scope: &str,
 ) -> Result<DeviceCode, SyncError> {
     let http = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|e| SyncError::Http(e.to_string()))?;
@@ -633,6 +740,7 @@ pub async fn poll_device_flow_once_at(
     current_interval_secs: u64,
 ) -> Result<DevicePoll, SyncError> {
     let http = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|e| SyncError::Http(e.to_string()))?;
@@ -697,6 +805,9 @@ fn parse_device_poll(v: &Value, current_interval_secs: u64) -> Result<DevicePoll
 
 #[cfg(test)]
 mod tests {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
     use super::*;
 
     #[test]
@@ -723,5 +834,69 @@ mod tests {
             parse_device_poll(&json!({ "error": "access_denied" }), 5),
             Err(SyncError::AuthDenied)
         ));
+    }
+
+    #[test]
+    fn unpacks_tarball_snapshot_stripping_prefix_and_filtering_paths() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let files: &[(&str, &[u8])] = &[
+                ("bubb4rd-gliide-data-abc123/gliide.json", b"{\"format\":1}\n"),
+                ("bubb4rd-gliide-data-abc123/bank.json", b"{\"schema\":1}\n"),
+                ("bubb4rd-gliide-data-abc123/applications/app-1.json", b"{}\n"),
+                ("bubb4rd-gliide-data-abc123/notes/ignored.txt", b"ignore me"),
+                ("bubb4rd-gliide-data-abc123/.github/workflows/ci.yml", b"ignore"),
+            ];
+            for (path, bytes) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, path, *bytes).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let gz = encoder.finish().unwrap();
+
+        let snap = unpack_tarball_snapshot(&gz).expect("valid archive");
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap.get("gliide.json").map(Vec::as_slice), Some(&b"{\"format\":1}\n"[..]));
+        assert_eq!(snap.get("bank.json").map(Vec::as_slice), Some(&b"{\"schema\":1}\n"[..]));
+        assert_eq!(
+            snap.get("applications/app-1.json").map(Vec::as_slice),
+            Some(&b"{}\n"[..])
+        );
+        assert!(!snap.contains_key("notes/ignored.txt"));
+        assert!(!snap.contains_key(".github/workflows/ci.yml"));
+    }
+
+    #[test]
+    fn maps_secondary_rate_limit_403_and_defaults_empty_branch() {
+        let headers = reqwest::header::HeaderMap::new();
+        let secondary = br#"{"message":"You have exceeded a secondary rate limit."}"#;
+        assert!(matches!(
+            map_error(StatusCode::FORBIDDEN, &headers, secondary),
+            SyncError::RateLimited {
+                retry_after_secs: None
+            }
+        ));
+
+        let forbidden = br#"{"message":"Resource not accessible by personal access token"}"#;
+        assert!(matches!(
+            map_error(StatusCode::FORBIDDEN, &headers, forbidden),
+            SyncError::Unauthorized
+        ));
+
+        let info = parse_repo_info(&json!({
+            "owner": { "login": "bubb4rd" },
+            "name": "gliide-data",
+            "default_branch": "",
+            "private": true,
+            "html_url": "https://github.com/bubb4rd/gliide-data",
+            "size": 0
+        }))
+        .unwrap();
+        assert_eq!(info.default_branch, "main");
     }
 }

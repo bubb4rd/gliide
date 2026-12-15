@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use resume_store::Store;
 use resume_sync::{
@@ -26,6 +27,7 @@ use crate::state::{App, IDENTIFIER, lock};
 
 const KEYCHAIN_ACCOUNT: &str = "github-sync-token";
 const ACCOUNT_SETTING: &str = "sync_account";
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Optional GitHub OAuth App / GitHub App client ID for Device Flow sign-in (set at compile time or runtime via
 /// `GLIIDE_GITHUB_CLIENT_ID`). When absent, the UI seamlessly guides the user through a Fine-Grained PAT.
@@ -86,6 +88,18 @@ fn require_token() -> Result<String> {
     load_token()?.ok_or_else(|| {
         AppError::other("Sign in to GitHub first before accessing your private repository.")
     })
+}
+
+async fn require_token_async() -> Result<String> {
+    tokio::task::spawn_blocking(require_token).await?
+}
+
+async fn save_token_async(token: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || save_token(&token)).await?
+}
+
+fn normalize_branch(branch: Option<&str>) -> Option<&str> {
+    branch.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn save_account(app: &App, login: &str, name: Option<String>) -> Result<()> {
@@ -157,7 +171,7 @@ pub async fn auth_pat(app: &Arc<App>, token: String) -> Result<SyncAccountView> 
     let client = GitHubClient::new(trimmed.clone())?;
     let user = client.authenticated_user().await?;
     let repos = client.list_private_repos().await?;
-    save_token(&trimmed)?;
+    save_token_async(trimmed).await?;
     save_account(app, &user.login, user.name.clone())?;
     Ok(account_view(user.login, user.name, repos))
 }
@@ -198,7 +212,7 @@ pub async fn device_poll(
             let client = GitHubClient::new(access_token.clone())?;
             let user = client.authenticated_user().await?;
             let repos = client.list_private_repos().await?;
-            save_token(&access_token)?;
+            save_token_async(access_token).await?;
             save_account(app, &user.login, user.name.clone())?;
             Ok(SyncDevicePoll {
                 state: SyncDevicePollState::Authorized,
@@ -211,7 +225,7 @@ pub async fn device_poll(
 
 /// Lists the authenticated GitHub user and their accessible private repositories.
 pub async fn list_repos(app: &Arc<App>) -> Result<SyncAccountView> {
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let client = GitHubClient::new(token)?;
     let user = client.authenticated_user().await?;
     let repos = client.list_private_repos().await?;
@@ -225,9 +239,19 @@ pub async fn preview(
     name: String,
     branch: Option<String>,
 ) -> Result<SyncRepoPreview> {
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let client = GitHubClient::new(token)?;
-    let prev = preview_repo(&client, owner.trim(), name.trim(), branch.as_deref()).await?;
+    let branch_clean = normalize_branch(branch.as_deref());
+    let prev = tokio::time::timeout(
+        PREVIEW_TIMEOUT,
+        preview_repo(&client, owner.trim(), name.trim(), branch_clean),
+    )
+    .await
+    .map_err(|_| {
+        AppError::other(
+            "Timed out while checking the GitHub repository. Check your connection and try again.",
+        )
+    })??;
     Ok(SyncRepoPreview {
         owner: prev.probe.info.owner,
         name: prev.probe.info.name,
@@ -249,7 +273,7 @@ pub async fn create_repo(
     description: Option<String>,
 ) -> Result<SyncActionResult> {
     let _guard = app.sync_lane.lock().await;
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let repo_name = name.trim().to_owned();
     if repo_name.is_empty() {
         return Err(AppError::other("Enter a repository name first (for example, gliide-data)."));
@@ -313,10 +337,11 @@ pub async fn restore_repo(
     if sel.is_empty() {
         return Err(AppError::other("Select at least one category to restore."));
     }
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let store_path = require_store_path(app)?;
     let owner_t = owner.trim().to_owned();
     let name_t = name.trim().to_owned();
+    let branch_t = normalize_branch(branch.as_deref()).map(str::to_owned);
     let import_mode = match mode {
         SyncRestoreMode::Replace => ImportMode::Replace,
         SyncRestoreMode::Upsert => ImportMode::Upsert,
@@ -330,7 +355,7 @@ pub async fn restore_repo(
         let already_linked = existing.as_ref().is_some_and(|s| {
             s.repo_owner.eq_ignore_ascii_case(&owner_t)
                 && s.repo_name.eq_ignore_ascii_case(&name_t)
-                && branch.as_deref().is_none_or(|b| b == s.branch)
+                && branch_t.as_deref().is_none_or(|b| b == s.branch)
         });
         if !already_linked {
             handle.block_on(connect_existing_repo(
@@ -338,7 +363,7 @@ pub async fn restore_repo(
                 &client,
                 &owner_t,
                 &name_t,
-                branch.as_deref(),
+                branch_t.as_deref(),
             ))?;
         }
         Ok(handle.block_on(pull_restore_selected(&store, &client, import_mode, sel))?)
@@ -378,7 +403,7 @@ pub async fn restore_repo(
 /// Pushes current local data to the linked private repository.
 pub async fn push(app: &Arc<App>, message: Option<String>) -> Result<SyncActionResult> {
     let _guard = app.sync_lane.lock().await;
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let store_path = require_store_path(app)?;
     let commit_msg = message
         .map(|s| s.trim().to_owned())
@@ -404,10 +429,11 @@ pub async fn connect_and_push(
     branch: Option<String>,
 ) -> Result<SyncActionResult> {
     let _guard = app.sync_lane.lock().await;
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let store_path = require_store_path(app)?;
     let owner_t = owner.trim().to_owned();
     let name_t = name.trim().to_owned();
+    let branch_t = normalize_branch(branch.as_deref()).map(str::to_owned);
     let commit_msg = format!("sync: initialize gliide data from {}", os_tag());
 
     let handle = tokio::runtime::Handle::current();
@@ -419,7 +445,7 @@ pub async fn connect_and_push(
             &client,
             &owner_t,
             &name_t,
-            branch.as_deref(),
+            branch_t.as_deref(),
         ))?;
         Ok(handle.block_on(push_backup(&store, &client, &commit_msg))?)
     })
@@ -462,7 +488,7 @@ pub async fn sync_now(
     resolutions: HashMap<String, SyncConflictChoice>,
 ) -> Result<SyncNowResult> {
     let _guard = app.sync_lane.lock().await;
-    let token = require_token()?;
+    let token = require_token_async().await?;
     let store_path = require_store_path(app)?;
     let res_map: BTreeMap<String, ConflictChoice> = resolutions
         .into_iter()
@@ -686,5 +712,18 @@ fn format_restore_summary(r: &ImportReport) -> String {
         "Restored preferences from GitHub".to_owned()
     } else {
         format!("Restored {}", parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_branch_ignores_blank_values() {
+        assert_eq!(normalize_branch(None), None);
+        assert_eq!(normalize_branch(Some("")), None);
+        assert_eq!(normalize_branch(Some("   ")), None);
+        assert_eq!(normalize_branch(Some(" main ")), Some("main"));
     }
 }

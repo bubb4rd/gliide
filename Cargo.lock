@@ -5070,6 +5070,8 @@ name = "resume-sync"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
+ "futures-util",
  "reqwest",
  "resume-core",
  "resume-store",
@@ -5077,6 +5079,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

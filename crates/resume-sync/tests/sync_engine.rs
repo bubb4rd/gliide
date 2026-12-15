@@ -120,6 +120,9 @@ struct MockState {
     blobs_uploaded: usize,
     blobs_downloaded: usize,
     commits_created: usize,
+    trees_fetched: usize,
+    archives_fetched: usize,
+    enable_archive: bool,
 }
 
 impl MockRemote {
@@ -129,6 +132,22 @@ impl MockRemote {
             (owner.into(), name.into()),
             MockRepo::new(owner, name, private, auto_init),
         );
+    }
+
+    fn set_archive_enabled(&self, enabled: bool) {
+        self.inner.lock().unwrap().enable_archive = enabled;
+    }
+
+    fn reset_fetch_counts(&self) {
+        let mut s = self.inner.lock().unwrap();
+        s.blobs_downloaded = 0;
+        s.trees_fetched = 0;
+        s.archives_fetched = 0;
+    }
+
+    fn fetch_counts(&self) -> (usize, usize, usize) {
+        let s = self.inner.lock().unwrap();
+        (s.trees_fetched, s.blobs_downloaded, s.archives_fetched)
     }
 
     fn set_private(&self, owner: &str, name: &str, private: bool) {
@@ -212,7 +231,8 @@ impl Remote for MockRemote {
     }
 
     async fn get_tree(&self, repo: &RepoRef, commit_sha: &str) -> Result<RemoteTree, SyncError> {
-        let s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap();
+        s.trees_fetched += 1;
         let r = s
             .repos
             .get(&(repo.owner.clone(), repo.name.clone()))
@@ -348,6 +368,38 @@ impl Remote for MockRemote {
             .get_mut(&(repo.owner.clone(), repo.name.clone()))
             .ok_or_else(|| SyncError::NotFound(format!("{}/{}", repo.owner, repo.name)))?;
         Ok(r.commit_file(&repo.branch, path, bytes.to_vec(), message))
+    }
+
+    async fn get_archive(
+        &self,
+        repo: &RepoRef,
+        commit_sha: &str,
+    ) -> Result<Option<resume_sync::RepoSnapshot>, SyncError> {
+        let mut s = self.inner.lock().unwrap();
+        if !s.enable_archive {
+            return Ok(None);
+        }
+        s.archives_fetched += 1;
+        let r = s
+            .repos
+            .get(&(repo.owner.clone(), repo.name.clone()))
+            .ok_or_else(|| SyncError::NotFound(format!("{}/{}", repo.owner, repo.name)))?;
+        let commit = r
+            .commits
+            .get(commit_sha)
+            .ok_or_else(|| SyncError::NotFound(commit_sha.into()))?;
+        let entries = r
+            .trees
+            .get(&commit.tree_sha)
+            .cloned()
+            .unwrap_or_default();
+        let mut snap = resume_sync::RepoSnapshot::new();
+        for (path, blob_sha) in entries {
+            if let Some(bytes) = r.blobs.get(&blob_sha) {
+                snap.insert(path, bytes.clone());
+            }
+        }
+        Ok(Some(snap))
     }
 }
 
@@ -691,4 +743,119 @@ async fn preview_repo_and_selective_restore_respect_categories_and_foreign_keys(
     clear_sync_state(exp_only.conn()).unwrap();
     assert!(load_sync_state(exp_only.conn()).unwrap().is_none());
     assert!(exp_only.bank().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn preview_repo_reuses_tree_skips_non_preview_blobs_and_handles_empty_repos() {
+    let remote = MockRemote::default();
+    // 1. Completely empty repo (0 commits) resolves cleanly with zero tree or blob downloads.
+    remote.add_repo("jane", "brand-new", true, false);
+    remote.reset_fetch_counts();
+    let empty_preview = preview_repo(&remote, "jane", "brand-new", None).await.unwrap();
+    assert_eq!(empty_preview.probe.kind, RepoKind::Empty);
+    assert!(empty_preview.manifest.is_none());
+    assert!(empty_preview.validation_error.is_none());
+    assert_eq!(remote.fetch_counts(), (0, 0, 0));
+
+    // 2. Auto-init repo (README.md only) resolves cleanly as Empty with 1 tree fetch and 0 blob downloads.
+    remote.add_repo("jane", "readme-only", true, true);
+    remote.reset_fetch_counts();
+    let boilerplate = preview_repo(&remote, "jane", "readme-only", Some("  ")).await.unwrap();
+    assert_eq!(boilerplate.probe.kind, RepoKind::Empty);
+    assert!(boilerplate.manifest.is_none());
+    assert_eq!(remote.fetch_counts(), (1, 0, 0));
+
+    // 3. Populated repo with many non-preview files (postings/analyses): when archive is unavailable,
+    // preview_repo fetches the tree ONCE and skips downloading postings/analyses/README blobs.
+    let store = sample_store();
+    connect_new_repo(&store, &remote, "gliide-data", None)
+        .await
+        .unwrap();
+    for i in 0..20 {
+        remote.human_edit(
+            "jane",
+            "gliide-data",
+            &format!("postings/post-{i}.json"),
+            b"{\"ignored_during_blob_preview\":true}".to_vec(),
+        );
+        remote.human_edit(
+            "jane",
+            "gliide-data",
+            &format!("analyses/ana-{i}.json"),
+            b"{\"ignored_during_blob_preview\":true}".to_vec(),
+        );
+    }
+
+    remote.set_archive_enabled(false);
+    remote.reset_fetch_counts();
+    let preview = preview_repo(&remote, "jane", "gliide-data", None)
+        .await
+        .unwrap();
+    assert_eq!(preview.probe.kind, RepoKind::GliideRepo);
+    assert!(preview.validation_error.is_none());
+    let manifest = preview.manifest.expect("manifest");
+    assert!(manifest.has_bank);
+    assert_eq!(manifest.applications, 1);
+    let (trees, blobs, archives) = remote.fetch_counts();
+    assert_eq!(trees, 1, "preview_repo should reuse tree from inspect_repo");
+    assert_eq!(archives, 0);
+    // Only gliide.json, bank.json, masters/*, stories/*, applications/* (5 blobs) — not the 40 postings/analyses or README.md.
+    assert_eq!(blobs, 5, "should only fetch preview-relevant blobs");
+}
+
+#[tokio::test]
+async fn preview_and_fresh_pull_use_single_archive_request_for_large_repos() {
+    let remote = MockRemote::default();
+    let store = sample_store();
+    // Add 10 applications so preview/restore exceeds the archive threshold.
+    for i in 2..=11 {
+        store
+            .put_application(&Application {
+                id: format!("app-{i}"),
+                posting_id: None,
+                analysis_id: None,
+                date: "2026-12-02".into(),
+                company: format!("Company {i}"),
+                role: "Software Engineer".into(),
+                url: None,
+                status: AppStatus::Applied,
+                now: Some(70.0),
+                projected: Some(85.0),
+                on_file: None,
+                resume_path: None,
+                cover_path: None,
+                notes: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+    }
+    connect_new_repo(&store, &remote, "gliide-data", None)
+        .await
+        .unwrap();
+
+    // Preview uses 1 tree fetch + 1 archive fetch + 0 individual blob fetches.
+    remote.set_archive_enabled(true);
+    remote.reset_fetch_counts();
+    let preview = preview_repo(&remote, "jane", "gliide-data", None)
+        .await
+        .unwrap();
+    assert!(preview.validation_error.is_none());
+    assert_eq!(preview.manifest.unwrap().applications, 11);
+    assert_eq!(remote.fetch_counts(), (1, 0, 1));
+
+    // Fresh-device restore also uses 1 archive fetch and 0 individual blob fetches.
+    let fresh = Store::open_in_memory().unwrap();
+    connect_existing_repo(&fresh, &remote, "jane", "gliide-data", None)
+        .await
+        .unwrap();
+    remote.reset_fetch_counts();
+    let pulled = pull_restore(&fresh, &remote, ImportMode::Replace)
+        .await
+        .unwrap();
+    assert!(matches!(
+        pulled,
+        PullOutcome::Applied { ref report, .. } if report.applications == 11 && report.has_bank
+    ));
+    assert_eq!(remote.fetch_counts(), (1, 0, 1));
+    assert_eq!(export(&store).unwrap(), export(&fresh).unwrap());
 }

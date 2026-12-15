@@ -96,6 +96,7 @@
   let preview = $state<SyncRepoPreview | null>(null);
   let previewBusy = $state(false);
   let previewError = $state<string | null>(null);
+  let previewSeq = 0;
 
   // 2C-2 selective restore checkboxes
   let selection = $state<SyncImportSelection>({
@@ -134,7 +135,10 @@
     devicePolling = false;
   }
 
-  onDestroy(stopPolling);
+  onDestroy(() => {
+    previewSeq++;
+    stopPolling();
+  });
 
   onMount(async () => {
     try {
@@ -148,11 +152,13 @@
     }
   });
 
-  async function loadAccountAndDefaultRepo() {
+  async function loadAccountAndDefaultRepo(preloadedAccount?: SyncAccountView) {
+    const seq = ++previewSeq;
     previewBusy = true;
     previewError = null;
     try {
-      const acc = await syncListRepos();
+      const acc = preloadedAccount ?? (await syncListRepos());
+      if (seq !== previewSeq) return;
       account = acc;
       switchAccount = false;
 
@@ -170,13 +176,14 @@
         }
       }
       if (pick) {
-        await selectRepo(pick.owner, pick.name, pick.branch);
+        await selectRepo(pick.owner, pick.name, pick.branch, seq);
       } else {
         selectedRepo = null;
         preview = null;
         pickingRepo = true;
       }
     } catch (e) {
+      if (seq !== previewSeq) return;
       const err = appError(e).message;
       previewError = err;
       // If token expired or revoked, let the user re-authenticate cleanly.
@@ -185,22 +192,30 @@
         authError = err;
       }
     } finally {
-      previewBusy = false;
+      if (seq === previewSeq) {
+        previewBusy = false;
+      }
     }
   }
 
-  async function selectRepo(owner: string, name: string, branch: string | null = null) {
+  async function selectRepo(owner: string, name: string, branch: string | null = null, inheritedSeq?: number) {
+    const seq = inheritedSeq ?? ++previewSeq;
+    const sameRepo =
+      selectedRepo?.owner === owner && selectedRepo?.name === name && selectedRepo?.branch === branch;
     selectedRepo = { owner, name, branch };
     pickingRepo = false;
+    if (!sameRepo) preview = null;
     previewBusy = true;
     previewError = null;
     try {
-      preview = await syncPreviewRepo(owner, name, branch);
-      if (preview.manifest) {
+      const next = await syncPreviewRepo(owner, name, branch);
+      if (seq !== previewSeq) return;
+      preview = next;
+      if (next.manifest) {
         selection = {
-          experience: preview.manifest.hasBank || preview.manifest.masterTitles.length > 0 || preview.manifest.stories > 0,
-          applications: preview.manifest.applications > 0,
-          preferences: preview.manifest.hasPreferences,
+          experience: next.manifest.hasBank || next.manifest.masterTitles.length > 0 || next.manifest.stories > 0,
+          applications: next.manifest.applications > 0,
+          preferences: next.manifest.hasPreferences,
         };
         // If every bucket is false (e.g. minimal repo), default all on so Restore stays intuitive.
         if (!selection.experience && !selection.applications && !selection.preferences) {
@@ -208,10 +223,13 @@
         }
       }
     } catch (e) {
+      if (seq !== previewSeq) return;
       preview = null;
       previewError = appError(e).message;
     } finally {
-      previewBusy = false;
+      if (seq === previewSeq) {
+        previewBusy = false;
+      }
     }
   }
 
@@ -226,7 +244,7 @@
       account = acc;
       status = await syncStatus();
       switchAccount = false;
-      await loadAccountAndDefaultRepo();
+      await loadAccountAndDefaultRepo(acc);
     } catch (e) {
       authError = appError(e).message;
     } finally {
@@ -260,7 +278,7 @@
           account = res.account;
           status = await syncStatus();
           switchAccount = false;
-          await loadAccountAndDefaultRepo();
+          await loadAccountAndDefaultRepo(res.account);
         } else {
           schedulePoll(deviceCode, res.nextInterval);
         }
@@ -359,6 +377,9 @@
   }
 
   async function handleForgetAccount() {
+    previewSeq++;
+    previewBusy = false;
+    previewError = null;
     stopPolling();
     try {
       status = await syncDisconnect(true);
@@ -693,15 +714,16 @@
       {#if previewError}
         <div class="preview-empty">
           <p class="error" role="alert"><Icon icon={TriangleAlert} size={14} /> <span>{previewError}</span></p>
-          {#if selectedRepo}
-            <Button
-              size="sm"
-              icon={RefreshCw}
-              onclick={() => void selectRepo(selectedRepo!.owner, selectedRepo!.name, selectedRepo!.branch)}
-            >
-              Try again
-            </Button>
-          {/if}
+          <Button
+            size="sm"
+            icon={RefreshCw}
+            onclick={() =>
+              selectedRepo
+                ? void selectRepo(selectedRepo.owner, selectedRepo.name, selectedRepo.branch)
+                : void loadAccountAndDefaultRepo()}
+          >
+            Try again
+          </Button>
         </div>
       {:else if previewBusy && !preview}
         <div class="preview-empty">
