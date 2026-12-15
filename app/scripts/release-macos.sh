@@ -7,8 +7,11 @@
 # Needs, once:
 # - A "Developer ID Application" identity in the login keychain (`security find-identity -v -p codesigning`).
 #   With more than one, pick with APPLE_SIGNING_IDENTITY.
-# - An App Store Connect API key: APPLE_API_ISSUER (Issuer ID), APPLE_API_KEY (Key ID), and its .p8 at
-#   ~/.appstoreconnect/private_keys/AuthKey_<Key ID>.p8, or APPLE_API_KEY_PATH.
+# - An App Store Connect notarization credential, either:
+#   - A `notarytool` keychain profile: APPLE_NOTARY_PROFILE (defaults to `notary`, stored once via
+#     `xcrun notarytool store-credentials notary …`), used when APPLE_API_ISSUER/APPLE_API_KEY are unset; or
+#   - An App Store Connect API key: APPLE_API_ISSUER (Issuer ID), APPLE_API_KEY (Key ID), and its .p8 at
+#     ~/.appstoreconnect/private_keys/AuthKey_<Key ID>.p8, or APPLE_API_KEY_PATH.
 # - The update key: ~/.tauri/gliide-updater.key, or TAURI_SIGNING_PRIVATE_KEY (its path or contents); its password
 #   in TAURI_SIGNING_PRIVATE_KEY_PASSWORD, else asked for. Its public half is tauri.conf.json's plugins.updater.pubkey.
 #   Lose the key or its password and installed copies can never take another update.
@@ -32,11 +35,29 @@ if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
 $ids" ;;
 	esac
 fi
-[ -n "${APPLE_API_ISSUER:-}" ] || fail "set APPLE_API_ISSUER to the Issuer ID from App Store Connect → Users and Access → Integrations"
-[ -n "${APPLE_API_KEY:-}" ] || fail "set APPLE_API_KEY to the API key's Key ID"
-APPLE_API_KEY_PATH=${APPLE_API_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$APPLE_API_KEY.p8}
-[ -f "$APPLE_API_KEY_PATH" ] || fail "no API key file at $APPLE_API_KEY_PATH"
-export APPLE_SIGNING_IDENTITY APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+if [ -n "${APPLE_API_ISSUER:-}" ] || [ -n "${APPLE_API_KEY:-}" ]; then
+	[ -n "${APPLE_API_ISSUER:-}" ] || fail "set APPLE_API_ISSUER to the Issuer ID from App Store Connect → Users and Access → Integrations"
+	[ -n "${APPLE_API_KEY:-}" ] || fail "set APPLE_API_KEY to the API key's Key ID"
+	APPLE_API_KEY_PATH=${APPLE_API_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$APPLE_API_KEY.p8}
+	[ -f "$APPLE_API_KEY_PATH" ] || fail "no API key file at $APPLE_API_KEY_PATH"
+	export APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+	notary_mode=api
+else
+	APPLE_NOTARY_PROFILE=${APPLE_NOTARY_PROFILE:-notary}
+	xcrun notarytool history --keychain-profile "$APPLE_NOTARY_PROFILE" >/dev/null 2>&1 ||
+		fail "no notarytool keychain profile '$APPLE_NOTARY_PROFILE' (store one with 'xcrun notarytool store-credentials $APPLE_NOTARY_PROFILE' or set APPLE_API_ISSUER and APPLE_API_KEY)"
+	notary_mode=profile
+fi
+export APPLE_SIGNING_IDENTITY
+
+notary_submit() {
+	if [ "$notary_mode" = api ]; then
+		xcrun notarytool submit "$1" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" \
+			--issuer "$APPLE_API_ISSUER" --wait
+	else
+		xcrun notarytool submit "$1" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+	fi
+}
 
 TAURI_SIGNING_PRIVATE_KEY=${TAURI_SIGNING_PRIVATE_KEY:-$HOME/.tauri/gliide-updater.key}
 case $TAURI_SIGNING_PRIVATE_KEY in
@@ -57,6 +78,11 @@ version=$(node -p "require('./src-tauri/tauri.conf.json').version")
 grep -q "^version = \"$version\"$" src-tauri/Cargo.toml || fail "src-tauri/Cargo.toml's version isn't $version (tauri.conf.json's)"
 
 echo "Signing as: $APPLE_SIGNING_IDENTITY"
+if [ "$notary_mode" = profile ]; then
+	echo "Notarizing with keychain profile: $APPLE_NOTARY_PROFILE"
+else
+	echo "Notarizing with App Store Connect API key: $APPLE_API_KEY"
+fi
 echo "Version: $version"
 started=$(mktemp)
 unpacked=$(mktemp -d)
@@ -68,8 +94,30 @@ pnpm tauri build "$@"
 built=$(find ../target -path '*/release/bundle/*' \( -name '*.app' -o -name '*.dmg' -o -name '*.app.tar.gz' \) \
 	! -name 'rw.*.dmg' -newer "$started" -prune)
 [ -n "$built" ] || fail "no .app or .dmg built under ../target"
+app=$(printf '%s\n' "$built" | grep '\.app$' | head -n 1)
+[ -n "$app" ] || fail "no .app built under ../target"
 bundle=$(printf '%s\n' "$built" | grep '\.app\.tar\.gz$' | head -n 1)
 [ -n "$bundle" ] || fail "no updater bundle (.app.tar.gz) built; is bundle.createUpdaterArtifacts on?"
+
+# Tauri only notarizes .app itself when API key env vars are set; with a notarytool keychain profile, notarize and
+# staple the signed .app here, then repack and re-sign the updater tarball so installed copies unpack the stapled app.
+if [ "$notary_mode" = profile ]; then
+	notarize_zip="$unpacked/notarize.zip"
+	ditto -c -k --keepParent "$app" "$notarize_zip"
+	notary_submit "$notarize_zip"
+	rm -f "$notarize_zip"
+	xcrun stapler staple "$app"
+	COPYFILE_DISABLE=1 tar -czf "$bundle" -C "$(dirname "$app")" "$(basename "$app")"
+	if [ -f "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+		(
+			key=$TAURI_SIGNING_PRIVATE_KEY
+			unset TAURI_SIGNING_PRIVATE_KEY
+			pnpm tauri signer sign -f "$key" --app-version "$version" "$bundle"
+		)
+	else
+		pnpm tauri signer sign --app-version "$version" "$bundle"
+	fi
+fi
 [ -f "$bundle.sig" ] || fail "no signature beside $bundle"
 
 printf '%s\n' "$built" | while IFS= read -r path; do
@@ -82,15 +130,14 @@ printf '%s\n' "$built" | while IFS= read -r path; do
 	*.app.tar.gz)
 		# What an installed copy will unpack: the same notarized, stapled app.
 		tar -xzf "$path" -C "$unpacked"
-		for app in "$unpacked"/*.app; do
-			codesign --verify --deep --strict "$app"
-			xcrun stapler validate "$app"
+		for extracted in "$unpacked"/*.app; do
+			codesign --verify --deep --strict "$extracted"
+			xcrun stapler validate "$extracted"
 		done
 		;;
 	*.dmg)
 		codesign --verify "$path" 2>/dev/null || codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$path"
-		xcrun notarytool submit "$path" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" \
-			--issuer "$APPLE_API_ISSUER" --wait
+		notary_submit "$path"
 		xcrun stapler staple "$path"
 		spctl --assess --type open --context context:primary-signature --verbose=2 "$path"
 		;;
