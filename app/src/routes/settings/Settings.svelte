@@ -48,13 +48,11 @@
     type FeedSettingsView,
     type NotificationPermission,
     notificationPermission,
-    openLoginItems,
     openNotificationSettings,
     requestNotifications,
     type Settings,
     type Theme,
   } from "$lib/api";
-  import { CATEGORY, COUNTRIES, EMPLOYMENT, SENIORITY, countryName } from "$lib/feed";
   import type { KeyBindings } from "$lib/keys";
   import { deviceLabel, isMac, osLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
@@ -68,7 +66,6 @@
     Checkbox,
     Icon,
     Input,
-    Menu,
     Nav,
     NavItem,
     ReleaseNotes,
@@ -80,6 +77,7 @@
   import Activity from "./Activity.svelte";
   import Agents from "./Agents.svelte";
   import Benchmark from "./Benchmark.svelte";
+  import Feed from "./Feed.svelte";
   import Sync from "./Sync.svelte";
   import Usage from "./Usage.svelte";
 
@@ -209,20 +207,14 @@
     if (isMac) readPermission();
   });
 
-  // ── Feed ──
-  type FilterKey = "seniority" | "employment" | "category" | "countries";
-  const FILTER_MODES = [
-    { value: "auto", label: "Auto" },
-    { value: "custom", label: "Custom" },
-  ];
-  const ALL_MASTERS = "";
+  // ── Feed & Sources ──
   const BOARDS_ATS = "Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable or Recruitee";
   const APIFY_TOKENS = "https://console.apify.com/settings/integrations";
 
   let feedView = $state<FeedSettingsView | null>(null);
   /** Bumped when a feed save fails, so its controls redraw from what's stored. */
   let feedResets = $state(0);
-  let feedDrafts = $state({ dailyChecks: "", threshold: "", apifyToken: "" });
+  let feedDrafts = $state({ apifyToken: "" });
   /** The careers link being added to the watchlist: cleared once saved, kept when it isn't. */
   let watchDraft = $state("");
   let watchInput = $state<ReturnType<typeof Input>>();
@@ -231,8 +223,6 @@
 
   $effect(() => {
     if (!fs) return;
-    feedDrafts.dailyChecks = String(fs.dailyChecks);
-    feedDrafts.threshold = String(fs.threshold);
     feedDrafts.apifyToken = fs.apifyToken ?? "";
   });
 
@@ -247,33 +237,6 @@
       fs.apifyToken && "Fantastic.jobs",
     ].filter((source): source is string => !!source);
     return on.length > 1 ? `${on.slice(0, -1).join(", ")} and ${on.at(-1)}` : on[0];
-  });
-
-  const filters = $derived.by(() => {
-    if (!feedView) return [];
-    const { settings: chosen, auto } = feedView;
-    // Countries: the usual ones, then any other you or Auto have.
-    const countries = [...new Set([...COUNTRIES, ...auto.countries, ...(chosen.countries ?? [])])].map((c) => ({
-      value: c,
-      label: countryName(c),
-    }));
-    const rows: { key: FilterKey; label: string; options: { value: string; label: string }[] }[] = [
-      { key: "seniority", label: "Seniority", options: SENIORITY },
-      { key: "employment", label: "Employment", options: EMPLOYMENT },
-      { key: "category", label: "Category", options: CATEGORY },
-      { key: "countries", label: "Countries", options: countries },
-    ];
-    return rows.map((row) => {
-      const words = auto[row.key].map((v) => row.options.find((o) => o.value === v)?.label ?? v);
-      const years = auto.years === 1 ? "1 year" : `${Math.round(auto.years * 10) / 10} years`;
-      const autoText =
-        row.key === "countries" && !words.length
-          ? "Anywhere: your experience names no country."
-          : !words.length
-            ? "Nothing to go on yet: import your resume in Experience."
-            : `${words.join(", ")}${row.key === "seniority" ? `, from ${years} of experience` : ""}.`;
-      return { ...row, custom: chosen[row.key], autoText };
-    });
   });
 
   async function saveFeed(patch: Partial<FeedSettingsDto>): Promise<boolean> {
@@ -338,55 +301,8 @@
     );
   }
 
-  /** The sentence under Pull while gliide is closed: what it does, or why it can't, or what macOS wants first. */
-  const backgroundLine = $derived.by(() => {
-    const status = feedView?.background;
-    if (status === "unbundled") return "Only gliide installed as an app can pull while closed; this build runs outside one.";
-    if (status === "unsupported") return "Pulling while gliide is closed needs macOS 13 or later.";
-    if (status === "notFound") return "This copy of gliide can’t pull while closed. Install the latest release again.";
-    if (heldBack) return "macOS is holding it back. Allow gliide in System Settings → General → Login Items.";
-    return "Every 3 hours macOS opens gliide without a window to pull and check, within your daily checks.";
-  });
-  /** On, and registered, but held back in Login Items until you allow it. */
-  const heldBack = $derived(feedView?.background === "requiresApproval" && !!fs?.background);
-  /** macOS can run the agent here (an installed app, macOS 13 or later, its plist in the bundle). */
-  const backgroundPossible = $derived(
-    !!feedView && !["unbundled", "unsupported", "notFound"].includes(feedView.background),
-  );
-
-  function openLogin() {
-    openLoginItems().catch((e) => toast(appError(e).message, { tone: "danger" }));
-  }
-
   function visit(url: string) {
     openUrl(url).catch((e) => toast(`Couldn’t open ${url}: ${appError(e).message}`, { tone: "danger" }));
-  }
-
-  /** Custom starts from what Auto works out, so switching changes nothing until you do. */
-  function setFilterMode(key: FilterKey, mode: string) {
-    if (feedView) saveFeed({ [key]: mode === "auto" ? null : [...feedView.auto[key]] });
-  }
-
-  function toggleFilter(key: FilterKey, options: { value: string }[], value: string, on: boolean) {
-    const chosen = new Set(fs?.[key] ?? []);
-    if (on) chosen.add(value);
-    else chosen.delete(value);
-    // In the list's order, then any value the list doesn't show.
-    const listed = options.map((o) => o.value);
-    saveFeed({ [key]: [...listed.filter((v) => chosen.has(v)), ...[...chosen].filter((v) => !listed.includes(v))] });
-  }
-
-  /** A whole number from `min` to `max`, saved; anything else goes back to what's stored, and says why. */
-  function commitNumber(key: "dailyChecks" | "threshold", min: number, max: number) {
-    if (!fs) return;
-    const typed = feedDrafts[key].trim();
-    const n = Number(typed);
-    if (!typed || !Number.isInteger(n) || n < min || n > max) {
-      feedDrafts[key] = String(fs[key]);
-      if (typed) toast(`Enter a whole number from ${min} to ${max}.`, { tone: "danger" });
-      return;
-    }
-    if (n !== fs[key]) saveFeed({ [key]: n });
   }
 
   // ── Browser extension loopback bridge (opt-in, local-only) ──
@@ -648,160 +564,13 @@
         {#if fs && feedView}
           {#key feedResets}
             {#if pane === "feed"}
-              <p class="lede">
-                New postings from {sources}, pulled every {fs.everyHours}
-                {fs.everyHours === 1 ? "hour" : "hours"} and checked against your masters up to your daily checks.
-              </p>
-              <Card pad>
-                <div class="card">
-              <dl class="fields">
-                <div class="field">
-                  <dt>Pull new postings</dt>
-                  <dd class="toggle">
-                    <Checkbox checked={fs.enabled} label="Pull new postings" onchange={(on) => saveFeed({ enabled: on })} />
-                  </dd>
-                </div>
-                {#if isMac}
-                  <div class="field field--detail">
-                    <dt>Pull while gliide is closed</dt>
-                    <dd class="toggle">
-                      <Checkbox
-                        checked={fs.background}
-                        label="Pull while gliide is closed"
-                        disabled={!fs.enabled || !backgroundPossible}
-                        onchange={(on) => saveFeed({ background: on })}
-                      />
-                    </dd>
-                    <dd class={["detail", heldBack && "detail--action"]}>
-                      <p class="hint">{backgroundLine}</p>
-                      {#if heldBack}
-                        <Button size="sm" icon={ExternalLink} onclick={openLogin}>Open Login Items</Button>
-                      {/if}
-                    </dd>
-                  </div>
-                {/if}
-                <div class="field">
-                  <dt>Check against</dt>
-                  <dd>
-                    <Menu
-                      value={fs.master ?? ALL_MASTERS}
-                      options={[
-                        { value: ALL_MASTERS, label: "All masters" },
-                        ...feedView.masters.map((m) => ({ value: m.id, label: m.title })),
-                      ]}
-                      label="Masters the feed checks against"
-                      placement="bottom-end"
-                      onchange={(m) => saveFeed({ master: m === ALL_MASTERS ? null : m })}
-                    />
-                  </dd>
-                </div>
-                {#each filters as filter (filter.key)}
-                  <div class="field field--detail">
-                    <dt>{filter.label}</dt>
-                    <dd>
-                      <Segmented
-                        options={FILTER_MODES}
-                        value={filter.custom === null ? "auto" : "custom"}
-                        label="{filter.label}: auto or custom"
-                        onchange={(mode) => setFilterMode(filter.key, mode)}
-                      />
-                    </dd>
-                    <dd class="detail">
-                      {#if filter.custom === null}
-                        <p class="hint">{filter.autoText}</p>
-                      {:else}
-                        {@const chosen = filter.custom}
-                        <div class="options">
-                          {#each filter.options as option (option.value)}
-                            {@const on = chosen.includes(option.value)}
-                            <label class="option">
-                              <Checkbox
-                                checked={on}
-                                label={option.label}
-                                disabled={on && chosen.length === 1}
-                                onchange={(next) => toggleFilter(filter.key, filter.options, option.value, next)}
-                              />
-                              <span>{option.label}</span>
-                            </label>
-                          {/each}
-                        </div>
-                      {/if}
-                    </dd>
-                  </div>
-                {/each}
-                <div class="field">
-                  <dt>Only jobs that sponsor a visa</dt>
-                  <dd class="toggle">
-                    <Checkbox
-                      checked={fs.needsVisa}
-                      label="Only jobs that sponsor a visa"
-                      onchange={(on) => saveFeed({ needsVisa: on })}
-                    />
-                  </dd>
-                </div>
-                <div class="field">
-                  <dt>Include jobs that need a clearance</dt>
-                  <dd class="toggle">
-                    <Checkbox
-                      checked={fs.includeClearance}
-                      label="Include jobs that need a clearance"
-                      onchange={(on) => saveFeed({ includeClearance: on })}
-                    />
-                  </dd>
-                </div>
-                <div class="field">
-                  <dt>Include jobs without a known place</dt>
-                  <dd class="toggle">
-                    <Checkbox
-                      checked={fs.includeUnknownLocation}
-                      label="Include jobs without a known place"
-                      onchange={(on) => saveFeed({ includeUnknownLocation: on })}
-                    />
-                  </dd>
-                </div>
-                <div class="field">
-                  <dt><label for="feed-daily">Daily checks</label></dt>
-                  <dd class="controls">
-                    <span class="number">
-                      <Input
-                        id="feed-daily"
-                        size="md"
-                        inputmode="numeric"
-                        autocomplete="off"
-                        class="num"
-                        bind:value={feedDrafts.dailyChecks}
-                        onblur={() => commitNumber("dailyChecks", 0, 500)}
-                        onkeydown={onEnter}
-                      />
-                    </span>
-                    <span class="unit">a day</span>
-                  </dd>
-                </div>
-                <div class="field">
-                  <dt>
-                    <label for="feed-threshold" {@attach tip("A checked posting whose best master scores at least this is a fit")}>
-                      Fit threshold
-                    </label>
-                  </dt>
-                  <dd class="controls">
-                    <span class="number">
-                      <Input
-                        id="feed-threshold"
-                        size="md"
-                        inputmode="numeric"
-                        autocomplete="off"
-                        class="num"
-                        bind:value={feedDrafts.threshold}
-                        onblur={() => commitNumber("threshold", 0, 100)}
-                        onkeydown={onEnter}
-                      />
-                    </span>
-                    <span class="unit">%</span>
-                  </dd>
-                </div>
-              </dl>
-                </div>
-              </Card>
+              <Feed
+                {feedView}
+                {sources}
+                resets={feedResets}
+                {saveFeed}
+                onOpenSources={() => shell.openSettings("sources")}
+              />
             {:else}
               <p class="lede">Each pull asks freehire, then every source that’s on here.</p>
               <Card pad>
@@ -1272,13 +1041,6 @@
   .detail .hint:first-child {
     margin-top: 0;
   }
-  /* A meta sentence with its one action at the trailing edge (Pull while gliide is closed, held back by macOS). */
-  .detail--action {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-4);
-  }
   .link-field {
     width: 280px;
   }
@@ -1323,31 +1085,6 @@
     .link:hover {
       text-decoration: underline;
     }
-  }
-  .options {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-    gap: var(--space-1) var(--space-4);
-  }
-  .option {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-height: var(--control-sm);
-    min-width: 0;
-    color: var(--ink);
-  }
-  .option span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .number {
-    width: 72px;
-  }
-  .unit {
-    min-width: 4ch;
-    color: var(--ink-3);
   }
   /* A checkbox on the label's center line, not the dd's text baseline. */
   .toggle {
