@@ -482,7 +482,7 @@ pub async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&app)).await?
 }
 
-fn default_settings() -> Settings {
+pub(crate) fn default_settings() -> Settings {
     let export_dir = dirs::document_dir()
         .map(|d| d.join("Resumes"))
         .or_else(|| dirs::home_dir().map(|h| h.join("Documents").join("Resumes")))
