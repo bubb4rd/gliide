@@ -84,6 +84,11 @@ pub struct App {
     /// [`FEED_LOCK_FILE`] in the data folder; `None` for a store with no folder (in memory), which only this process
     /// can pull into.
     pub feed_lock: Option<PathBuf>,
+    /// Path to `gliide.sqlite` on disk, used by `sync.rs` to run `resume-sync` against WAL SQLite without holding
+    /// `self.store` across network awaits. `None` for an in-memory store.
+    pub store_path: Option<PathBuf>,
+    /// Serializes GitHub sync operations so two pulls/pushes never race.
+    pub sync_lane: tokio::sync::Mutex<()>,
     /// Settings → Benchmark's run (benchmark.rs).
     pub benchmark: Mutex<BenchRun>,
     pub emit: Emit,
@@ -148,6 +153,7 @@ impl App {
         })?;
         let mut app = Self::new(store, emit).map_err(|e| problem(StartupKind::Unreadable, e.message))?;
         app.feed_lock = Some(dir.join(FEED_LOCK_FILE));
+        app.store_path = Some(file);
         Ok(app)
     }
 
@@ -170,6 +176,8 @@ impl App {
             feed: Mutex::new(FeedRun::default()),
             feed_lane: tokio::sync::Mutex::new(()),
             feed_lock: None,
+            store_path: None,
+            sync_lane: tokio::sync::Mutex::new(()),
             benchmark: Mutex::new(BenchRun::default()),
             emit,
         };
@@ -186,6 +194,16 @@ impl App {
         lock(&self.store).put_setting(SETTINGS, s)?;
         *lock(&self.settings) = s.clone();
         Ok(())
+    }
+
+    /// Reloads `settings` from SQLite and clears rendered master-page cache (called after a GitHub sync pull/restore).
+    pub fn reload_after_sync(&self) -> Result<Settings> {
+        let fresh = lock(&self.store)
+            .setting::<Settings>(SETTINGS)?
+            .unwrap_or_else(default_settings);
+        *lock(&self.settings) = fresh.clone();
+        lock(&self.pages).clear();
+        Ok(fresh)
     }
 
     /// Remembers which model id served `out`, asked for as `asked`; a store error is logged, never fails the call.

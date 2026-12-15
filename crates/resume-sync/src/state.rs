@@ -157,3 +157,13 @@ pub fn replace_sync_tree(
     tx.commit()?;
     Ok(())
 }
+
+/// Clears `sync_state` and `sync_tree` (disconnects the repository without touching any user data).
+pub fn clear_sync_state(conn: &Connection) -> Result<(), SyncError> {
+    ensure_sync_tables(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM sync_state", [])?;
+    tx.execute("DELETE FROM sync_tree", [])?;
+    tx.commit()?;
+    Ok(())
+}

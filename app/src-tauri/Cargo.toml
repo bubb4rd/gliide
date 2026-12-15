@@ -24,6 +24,8 @@ dirs = "7"
 iana-time-zone = "0.1"
 # Company logos you set: decoded, scaled to fit and stored as PNG (Typst's formats already built, plus BMP and ICO).
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+# GitHub private-repo sync token stored only in the OS credential store (macOS Keychain / Windows Credential Manager).
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 percent-encoding = "2"
 # Settings → Benchmark: its fixtures, calls and scores, and the reference shipped with the app.
 resume-bench = { path = "../../crates/resume-bench" }
@@ -33,6 +35,7 @@ resume-llm = { path = "../../crates/resume-llm" }
 resume-pipeline = { path = "../../crates/resume-pipeline" }
 resume-render = { path = "../../crates/resume-render" }
 resume-store = { path = "../../crates/resume-store" }
+resume-sync = { path = "../../crates/resume-sync" }
 resume-tailor = { path = "../../crates/resume-tailor" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::SyncError;
-use crate::remote::{HeadCheck, Remote, RemoteTree, RepoInfo, RepoRef, TreeUpdate};
+use crate::remote::{CommitMeta, GitHubUser, HeadCheck, Remote, RemoteTree, RepoInfo, RepoRef, TreeUpdate};
 
 const DEFAULT_API_BASE: &str = "https://api.github.com";
 const DEFAULT_AUTH_BASE: &str = "https://github.com";
@@ -48,6 +48,50 @@ impl GitHubClient {
             api_base: api_base.into().trim_end_matches('/').to_owned(),
             token: token.into(),
         })
+    }
+
+    /// Returns the authenticated GitHub user (`GET /user`).
+    pub async fn authenticated_user(&self) -> Result<GitHubUser, SyncError> {
+        let resp = self.send(Method::GET, "/user", None, None).await?;
+        let v = Self::read_json(resp).await?;
+        let login = v
+            .get("login")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SyncError::Remote("user response missing login".into()))?
+            .to_owned();
+        let name = v
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(GitHubUser { login, name })
+    }
+
+    /// Lists private repositories accessible to the authenticated user, most recently updated first.
+    /// Public repositories are never returned.
+    pub async fn list_private_repos(&self) -> Result<Vec<RepoInfo>, SyncError> {
+        let resp = self
+            .send(
+                Method::GET,
+                "/user/repos?visibility=private&affiliation=owner,collaborator&sort=updated&per_page=50",
+                None,
+                None,
+            )
+            .await?;
+        let v = Self::read_json(resp).await?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| SyncError::Remote("list_private_repos response was not an array".into()))?;
+        let mut repos = Vec::new();
+        for item in arr {
+            if let Ok(info) = parse_repo_info(item)
+                && info.private
+            {
+                repos.push(info);
+            }
+        }
+        Ok(repos)
     }
 
     async fn send(
@@ -400,6 +444,41 @@ impl Remote for GitHubClient {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| SyncError::Remote("seed_empty_repo response missing commit.sha".into()))
+    }
+
+    async fn commit_meta(&self, repo: &RepoRef, commit_sha: &str) -> Result<CommitMeta, SyncError> {
+        let resp = self
+            .send(
+                Method::GET,
+                &format!(
+                    "/repos/{}/{}/git/commits/{commit_sha}",
+                    repo.owner, repo.name
+                ),
+                None,
+                None,
+            )
+            .await?;
+        let v = Self::read_json(resp).await?;
+        let message = v
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let committed_at = v
+            .get("committer")
+            .and_then(|c| c.get("date"))
+            .and_then(Value::as_str)
+            .or_else(|| v.get("author").and_then(|a| a.get("date")).and_then(Value::as_str))
+            .map(str::to_owned);
+        Ok(CommitMeta {
+            sha: commit_sha.to_owned(),
+            message,
+            committed_at,
+        })
     }
 }
 

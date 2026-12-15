@@ -8,9 +8,10 @@ use resume_core::story::{Story, StoryKind, StorySource, StoryTheme};
 use resume_core::{Bank, Master, Resume, migrate_v1};
 use resume_store::{AppStatus, Application, Store};
 use resume_sync::{
-    HeadCheck, ImportMode, PullOutcome, PushOutcome, Remote, RemoteTree, RepoInfo, RepoKind,
-    RepoRef, SyncError, TreeUpdate, connect_existing_repo, connect_new_repo, content_hash, export,
-    inspect_repo, load_sync_state, pull_restore, push_backup, to_canonical_json,
+    HeadCheck, ImportMode, ImportSelection, PullOutcome, PushOutcome, Remote, RemoteTree, RepoInfo,
+    RepoKind, RepoRef, SyncError, TreeUpdate, clear_sync_state, connect_existing_repo,
+    connect_new_repo, content_hash, export, inspect_repo, load_sync_state, preview_repo,
+    pull_restore, pull_restore_selected, push_backup, to_canonical_json,
 };
 
 const V1: &str = include_str!("../../../fixtures/banks/jane-doe.v1.json");
@@ -608,4 +609,86 @@ async fn pulls_valid_human_edit_incrementally_and_rejects_broken_human_edit_safe
             .as_deref(),
         Some(good_head.as_str())
     );
+}
+
+#[tokio::test]
+async fn preview_repo_and_selective_restore_respect_categories_and_foreign_keys() {
+    let remote = MockRemote::default();
+    let mac_a = sample_store();
+    mac_a
+        .put_setting("settings", &serde_json::json!({ "theme": "dark" }))
+        .unwrap();
+    connect_new_repo(&mac_a, &remote, "gliide-data", None)
+        .await
+        .unwrap();
+
+    let preview = preview_repo(&remote, "jane", "gliide-data", None)
+        .await
+        .unwrap();
+    assert_eq!(preview.probe.kind, RepoKind::GliideRepo);
+    assert!(preview.validation_error.is_none());
+    let manifest = preview.manifest.expect("manifest");
+    assert!(manifest.has_bank);
+    assert!(manifest.owner_name.is_some());
+    assert!(manifest.entries > 0);
+    assert!(manifest.bullets > 0);
+    assert_eq!(manifest.master_titles.len(), 1);
+    assert_eq!(manifest.stories, 1);
+    assert_eq!(manifest.applications, 1);
+    assert!(manifest.has_preferences);
+
+    // Fresh device restoring ONLY experience (no applications, no preferences).
+    let exp_only = Store::open_in_memory().unwrap();
+    connect_existing_repo(&exp_only, &remote, "jane", "gliide-data", None)
+        .await
+        .unwrap();
+    let pulled = pull_restore_selected(
+        &exp_only,
+        &remote,
+        ImportMode::Replace,
+        ImportSelection {
+            experience: true,
+            applications: false,
+            preferences: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(pulled, PullOutcome::Applied { .. }));
+    assert!(exp_only.bank().unwrap().is_some());
+    assert_eq!(exp_only.masters().unwrap().len(), 1);
+    assert_eq!(exp_only.stories().unwrap().len(), 1);
+    assert_eq!(exp_only.applications().unwrap().len(), 0);
+    assert!(
+        exp_only
+            .setting::<serde_json::Value>("settings")
+            .unwrap()
+            .is_none()
+    );
+
+    // Fresh device restoring ONLY applications (no bank/masters — must remain FK-safe!).
+    let apps_only = Store::open_in_memory().unwrap();
+    connect_existing_repo(&apps_only, &remote, "jane", "gliide-data", None)
+        .await
+        .unwrap();
+    let pulled_apps = pull_restore_selected(
+        &apps_only,
+        &remote,
+        ImportMode::Replace,
+        ImportSelection {
+            experience: false,
+            applications: true,
+            preferences: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(pulled_apps, PullOutcome::Applied { .. }));
+    assert!(apps_only.bank().unwrap().is_none());
+    assert_eq!(apps_only.applications().unwrap().len(), 1);
+
+    // Disconnect clears sync_state without removing user data.
+    clear_sync_state(exp_only.conn()).unwrap();
+    assert!(load_sync_state(exp_only.conn()).unwrap().is_none());
+    assert!(exp_only.bank().unwrap().is_some());
 }

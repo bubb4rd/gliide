@@ -3308,6 +3308,218 @@ pub struct BenchStep {
     pub started_at: String,
 }
 
+// ── GitHub private-repo sync ────────────────────────────────────────────────────────────────────────────────────
+
+/// Classification of a candidate private repository inspected before restoring or linking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SyncRepoKind {
+    Empty,
+    GliideRepo,
+    OtherFiles,
+}
+
+/// How a restore handles local records not present in the remote snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SyncRestoreMode {
+    Replace,
+    Upsert,
+}
+
+/// Categories the user can choose to bring onto this device in the Split Connect UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncImportSelection {
+    pub experience: bool,
+    pub applications: bool,
+    pub preferences: bool,
+}
+
+/// One accessible private repository returned after GitHub sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncRepoOption {
+    pub owner: String,
+    pub name: String,
+    pub default_branch: String,
+    pub html_url: String,
+    pub empty: bool,
+}
+
+/// Authenticated GitHub account and its accessible private repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncAccountView {
+    pub login: String,
+    pub name: Option<String>,
+    pub repos: Vec<SyncRepoOption>,
+}
+
+/// Validated backup manifest shown in the right pane of Split Connect before restoring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncBackupManifest {
+    pub has_bank: bool,
+    pub owner_name: Option<String>,
+    pub entries: u32,
+    pub bullets: u32,
+    pub master_titles: Vec<String>,
+    pub stories: u32,
+    pub applications: u32,
+    pub rounds: u32,
+    pub debriefs: u32,
+    pub has_preferences: bool,
+}
+
+/// Live preview of a private repository for Split Connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncRepoPreview {
+    pub owner: String,
+    pub name: String,
+    pub branch: String,
+    pub html_url: String,
+    pub kind: SyncRepoKind,
+    pub commit_sha: Option<String>,
+    pub commit_message: Option<String>,
+    pub commit_at: Option<String>,
+    pub manifest: Option<SyncBackupManifest>,
+    pub validation_error: Option<String>,
+}
+
+/// Current local GitHub sync status (token presence only; never returns the secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncStatusView {
+    pub has_token: bool,
+    pub login: Option<String>,
+    pub device_flow_available: bool,
+    pub keychain_label: String,
+    pub repo_owner: Option<String>,
+    pub repo_name: Option<String>,
+    pub branch: Option<String>,
+    pub html_url: Option<String>,
+    pub last_synced_at: Option<String>,
+    pub dirty: bool,
+}
+
+/// One-time code returned when starting GitHub OAuth Device Flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncDeviceStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u32,
+    pub interval: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SyncDevicePollState {
+    Pending,
+    Authorized,
+}
+
+/// Result of one Device Flow poll.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncDevicePoll {
+    pub state: SyncDevicePollState,
+    pub next_interval: u32,
+    pub account: Option<SyncAccountView>,
+}
+
+/// Counts of records hydrated into SQLite by a restore or pull.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncImportReport {
+    pub has_bank: bool,
+    pub masters: u32,
+    pub stories: u32,
+    pub applications: u32,
+    pub rounds: u32,
+    pub debriefs: u32,
+}
+
+/// Result of restoring a private repository onto this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncRestoreResult {
+    pub status: SyncStatusView,
+    pub report: SyncImportReport,
+    pub commit_sha: Option<String>,
+    pub blobs_downloaded: u32,
+    pub message: String,
+}
+
+/// Result of creating a backup repo or pushing local changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncActionResult {
+    pub status: SyncStatusView,
+    pub commit_sha: Option<String>,
+    pub message: String,
+}
+
+/// Choice for resolving one sync conflict path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SyncConflictChoice {
+    KeepLocal,
+    KeepRemote,
+    KeepBoth,
+}
+
+/// One conflicting file surfaced by `sync_now`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncConflictView {
+    pub path: String,
+    pub detail: String,
+    pub can_keep_both: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SyncNowOutcome {
+    UpToDate,
+    Pulled,
+    Pushed,
+    Merged,
+    Conflicts,
+}
+
+/// Result of a full two-way `sync_now`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncNowResult {
+    pub outcome: SyncNowOutcome,
+    pub status: SyncStatusView,
+    pub message: String,
+    pub conflicts: Vec<SyncConflictView>,
+    pub auto_merged: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Agent, Backdrop, Mode, Role, Routes, Settings};
