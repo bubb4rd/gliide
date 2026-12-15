@@ -40,6 +40,18 @@ fn json_ld(doc: &Html) -> Option<Found> {
     json_ld_values(doc).find_map(|v| find_job(&v, 0).and_then(job_posting))
 }
 
+/// The first JSON-LD `JobPosting` parsed from raw JSON-LD strings extracted by the browser extension.
+pub(crate) fn json_ld_from_strings(blocks: &[String]) -> Option<Found> {
+    blocks
+        .iter()
+        .filter_map(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .or_else(|_| serde_json::from_str(&raw.replace(['\n', '\r'], " ")))
+                .ok()
+        })
+        .find_map(|v| find_job(&v, 0).and_then(job_posting))
+}
+
 /// The pay in a page's JSON-LD `JobPosting` (`baseSalary`): for boards read from their own data whose pages also
 /// carry it (Ashby).
 pub(crate) fn salary(html: &str) -> Option<Salary> {

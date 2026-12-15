@@ -703,6 +703,7 @@ only the page count needs the loop.
 |---|---|
 | Pasted link | Board APIs where public (Greenhouse, Lever; Workday's career-site data `/wday/cxs/{tenant}/{site}/job/…`, SmartRecruiters' Posting API, Workable's `api/v2/accounts/{account}/jobs/{shortcode}`, Recruitee's `api/offers/{slug}`), Ashby's job page data (its board API has no company name), else schema.org `JobPosting` JSON-LD, else `<main>` text; LinkedIn search links rewritten to the job page |
 | Pasted text | Used as is |
+| Browser extension | Opt-in WXT MV3 extension (`extension/`, Chrome/Helium/Firefox) over a local `127.0.0.1` bridge (`app/src-tauri/src/clip.rs`, `resume_ingest::from_browser`); preserves URL, JSON-LD and rendered text for bot-blocked or JS-rendered pages, or copies clean text offline ([`docs/browser-extension.md`](docs/browser-extension.md)) |
 | macOS | Global hotkey "evaluate clipboard"; share extension from Safari |
 | iOS | Share extension from Safari and the LinkedIn app (a native Swift target beside the Tauri app) |
 | Blocked sites (Indeed: HTTP 401) | The app says to paste the text |

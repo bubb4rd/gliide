@@ -2,12 +2,14 @@
 /target/
 **/target/
 
-# Node / Svelte / Tauri
+# Node / Svelte / Tauri / WXT extension
 node_modules/
 dist/
 build/
 .svelte-kit/
 app/src-tauri/gen/
+extension/.output/
+extension/.wxt/
 
 # Rendered output from ez render / tailor
 /out/

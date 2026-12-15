@@ -22,8 +22,9 @@ use tokio::task::AbortHandle;
 
 use crate::benchmark::BenchRun;
 use crate::dto::{
-    AgentsSettings, Backdrop, BenchRunStatus, ErrorKind, Feature, FeedStatus, Mode, Notifications,
-    Progress, Routes, Settings, Stage, StartupKind, StartupProblem, Theme,
+    AgentsSettings, Backdrop, BenchRunStatus, ErrorKind, ExtensionSettings, Feature, FeedStatus,
+    JobRow, Mode, Notifications, Progress, Routes, Settings, Stage, StartupKind, StartupProblem,
+    Theme,
 };
 use crate::error::{AppError, Result};
 use crate::export;
@@ -54,6 +55,8 @@ pub enum Event<'a> {
     Feed(&'a FeedStatus),
     /// `benchmark`: the benchmark's run, after every call and on every change of state.
     Benchmark(&'a BenchRunStatus),
+    /// `clip`: a job posting arrived from the browser helper extension.
+    Clip(&'a JobRow),
 }
 
 /// How the app tells the UI (Tauri's events; a no-op or a log without the webview).
@@ -494,6 +497,7 @@ fn default_settings() -> Settings {
         onboarded: false,
         notifications: Notifications::default(),
         check_updates: true,
+        extension: ExtensionSettings::default(),
     }
 }
 

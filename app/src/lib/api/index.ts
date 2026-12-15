@@ -28,6 +28,8 @@ import type { EditTargets } from "./bindings/EditTargets";
 import type { EntryEdit } from "./bindings/EntryEdit";
 import type { EntryView } from "./bindings/EntryView";
 import type { Exported } from "./bindings/Exported";
+import type { ExtensionBridgeStatus } from "./bindings/ExtensionBridgeStatus";
+import type { ExtensionSettings } from "./bindings/ExtensionSettings";
 import type { FeedSettingsDto } from "./bindings/FeedSettingsDto";
 import type { FeedSettingsView } from "./bindings/FeedSettingsView";
 import type { FeedStatus } from "./bindings/FeedStatus";
@@ -156,6 +158,8 @@ export type * from "./bindings/EntryRow";
 export type * from "./bindings/EntryView";
 export type * from "./bindings/ErrorKind";
 export type * from "./bindings/Exported";
+export type * from "./bindings/ExtensionBridgeStatus";
+export type * from "./bindings/ExtensionSettings";
 export type * from "./bindings/FactKind";
 export type * from "./bindings/FactLine";
 export type * from "./bindings/Feature";
@@ -316,6 +320,10 @@ export function appError(e: unknown): AppError {
 export const agentStatuses = () => invoke<AgentStatus[]>("agent_statuses");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const setSettings = (settings: Settings) => invoke<Settings>("set_settings", { settings });
+/** Live status of the opt-in local browser-extension loopback bridge. */
+export const extensionBridgeStatus = () => invoke<ExtensionBridgeStatus>("extension_bridge_status");
+/** Generates a fresh local pairing token for the browser extension and saves settings. */
+export const regenerateExtensionToken = () => invoke<Settings>("regenerate_extension_token");
 /** Each asked `--model` alias or name → the model id that last served it (what names a chat's model). */
 export const models = () => invoke<Record<string, string>>("models");
 /** Every model call recorded, summed per day, feature, agent and model (Settings → Usage). */
@@ -727,3 +735,6 @@ export const onNotification = (handler: (path: string) => void): Promise<Unliste
 /** Event `speech`: what's been heard while the microphone is open; `stopped` once it ended on its own. */
 export const onSpeech = (handler: (h: Hearing) => void): Promise<UnlistenFn> =>
   listen<Hearing>("speech", (e) => handler(e.payload));
+/** Event `clip`: a job posting arrived from the browser helper extension. */
+export const onClip = (handler: (job: JobRow) => void): Promise<UnlistenFn> =>
+  listen<JobRow>("clip", (e) => handler(e.payload));

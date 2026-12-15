@@ -37,7 +37,11 @@
   import X from "@lucide/svelte/icons/x";
   import {
     appError,
+    extensionBridgeStatus,
+    regenerateExtensionToken,
     type Backdrop,
+    type ExtensionBridgeStatus,
+    type ExtensionSettings,
     feedSettings,
     setFeedSettings,
     type FeedSettingsDto,
@@ -132,7 +136,8 @@
       id: "sources",
       label: "Sources",
       icon: RadioTower,
-      terms: "feed linkedin watchlist careers boards greenhouse lever ashby workday fantastic.jobs apify token",
+      terms:
+        "feed linkedin watchlist careers boards greenhouse lever ashby workday fantastic.jobs apify token browser extension chrome helium firefox clip localhost bridge pairing",
     },
     {
       id: "sync",
@@ -383,6 +388,65 @@
     }
     if (n !== fs[key]) saveFeed({ [key]: n });
   }
+
+  // ── Browser extension loopback bridge (opt-in, local-only) ──
+  let bridge = $state<ExtensionBridgeStatus | null>(null);
+  let regenToken = $state(false);
+  const ext = $derived(s?.extension);
+
+  async function refreshBridge() {
+    try {
+      bridge = await extensionBridgeStatus();
+    } catch (e) {
+      console.error(`extension bridge: ${appError(e).message}`);
+    }
+  }
+
+  $effect(() => {
+    if (pane === "sources") void refreshBridge();
+  });
+
+  async function saveExtension(patch: Partial<ExtensionSettings>) {
+    if (!app.settings) return;
+    const saved = await save({ extension: { ...app.settings.extension, ...patch } });
+    if (saved) await refreshBridge();
+  }
+
+  async function copyExtensionToken() {
+    const token = ext?.token;
+    if (!token) return;
+    try {
+      await navigator.clipboard.writeText(token);
+      toast("Pairing token copied");
+    } catch {
+      toast("Couldn’t copy token to clipboard", { tone: "danger" });
+    }
+  }
+
+  async function newExtensionToken() {
+    if (regenToken) return;
+    regenToken = true;
+    try {
+      app.settings = await regenerateExtensionToken();
+      await refreshBridge();
+      toast("Generated a new pairing token");
+    } catch (e) {
+      toast(appError(e).message, { tone: "danger" });
+    } finally {
+      regenToken = false;
+    }
+  }
+
+  const bridgeLine = $derived.by(() => {
+    if (!ext?.enabled) {
+      return `Off by default. Turn on to let the gliide browser extension (Chrome, Helium, Firefox) send job postings directly to ${deviceLabel} over 127.0.0.1.`;
+    }
+    if (bridge?.listening && bridge.port) {
+      return `Listening on 127.0.0.1:${bridge.port} (${deviceLabel} only). Click the gliide extension icon on any job page to send it straight here.`;
+    }
+    if (bridge?.error) return bridge.error;
+    return "Starting local listener on 127.0.0.1…";
+  });
 
   async function save(patch: Partial<Settings>): Promise<boolean> {
     if (!app.settings) return false;
@@ -853,6 +917,71 @@
               </dl>
                 </div>
               </Card>
+              {#if ext}
+                <div class="ext-section">
+                  <p class="lede ext-lede">Browser extension</p>
+                  <Card pad>
+                    <div class="card">
+                      <dl class="fields" aria-label="Browser extension">
+                        <div class="field field--detail">
+                          <dt>Accept clips from browser</dt>
+                          <dd class="toggle">
+                            <Checkbox
+                              checked={ext.enabled}
+                              label="Accept clips from browser extension"
+                              onchange={(on) => saveExtension({ enabled: on })}
+                            />
+                          </dd>
+                          <dd class="detail">
+                            {#if ext.enabled && bridge?.error}
+                              <p class="problem" role="alert">{bridge.error}</p>
+                            {:else}
+                              <p class="hint">{bridgeLine}</p>
+                            {/if}
+                          </dd>
+                        </div>
+                        {#if ext.enabled}
+                          <div class="field">
+                            <dt>Bring gliide to front when a job arrives</dt>
+                            <dd class="toggle">
+                              <Checkbox
+                                checked={ext.focusWindow}
+                                label="Bring gliide to front when a job arrives"
+                                onchange={(on) => saveExtension({ focusWindow: on })}
+                              />
+                            </dd>
+                          </div>
+                          <div class="field field--detail">
+                            <dt>Require pairing token</dt>
+                            <dd class="toggle">
+                              <Checkbox
+                                checked={ext.requireToken}
+                                label="Require pairing token"
+                                onchange={(on) => saveExtension({ requireToken: on })}
+                              />
+                            </dd>
+                            <dd class="detail">
+                              <p class="hint">
+                                Optional extra lock: the extension must send this token in its Options page before
+                                gliide accepts a clip. Stays on {deviceLabel} and is never synced.
+                              </p>
+                              {#if ext.requireToken && ext.token}
+                                <div class="folder">
+                                  <span class="path">{ext.token}</span>
+                                  <Button size="sm" variant="ghost" onclick={copyExtensionToken}>Copy</Button>
+                                  <Button size="sm" disabled={regenToken} onclick={newExtensionToken}>
+                                    {regenToken ? "Updating…" : "New token"}
+                                  </Button>
+                                </div>
+                              {/if}
+                            </dd>
+                          </div>
+                        {/if}
+                      </dl>
+                    </div>
+                  </Card>
+                </div>
+              {/if}
             {/if}
           {/key}
         {/if}
@@ -1046,6 +1175,14 @@
   .lede {
     margin-bottom: var(--space-4);
     color: var(--ink-2);
+  }
+  .ext-section {
+    margin-top: var(--space-5);
+  }
+  .ext-lede {
+    margin-bottom: var(--space-2);
+    font-weight: var(--weight-medium);
+    color: var(--ink);
   }
   .problem {
     margin-top: var(--space-2);
