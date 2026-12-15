@@ -59,3 +59,36 @@ jobs:
 
       - name: Design lint
         run: node design/lint.mjs
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: extension/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check extension
+        working-directory: extension
+        run: pnpm exec tsc --noEmit
+
+      - name: Extension unit tests
+        working-directory: extension
+        run: pnpm test
+
+      - name: Build Chrome/Helium and Firefox bundles
+        working-directory: extension
+        run: |
+          pnpm build
+          pnpm build:firefox
