@@ -39,6 +39,7 @@
     type StoryView,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { shell } from "$lib/stores/shell.svelte";
   import { Speech, spokenLine } from "$lib/speech.svelte";
@@ -478,21 +479,21 @@
       disabled: !answer.trim() || reading !== null || speech.opening,
     },
     {
-      keys: ["⌘D"],
+      keys: [fmtKbd("mod+d")],
       label: speech.listening ? "Stop speaking" : "Speak your telling",
       run: speak,
       disabled: reading !== null || speech.busy || !!speech.off,
     },
     { keys: ["R"], label: "Tell it again", run: () => void tellAgain(), disabled: reading !== null },
     { keys: ["Esc"], label: "Back to the story", run: () => (telling = false) },
-    { keys: ["⌘⌫"], label: "Delete story", run: () => void remove() },
+    { keys: [fmtKbd("mod+Backspace")], label: "Delete story", run: () => void remove() },
   ]);
   const KEYS: KeyCommand[] = $derived([
     { keys: ["↑", "↓"], label: "Select" },
     { keys: ["⏎"], label: "Edit", run: () => startEdit(selectedKey), disabled: !view },
     { keys: ["P"], label: "Tell it", run: () => void startTelling(), disabled: !canTell },
     { keys: ["E"], label: "Happened in…", run: () => openMenu("entry"), disabled: !view },
-    { keys: ["⌘⌫"], label: "Delete story", run: () => void remove(), disabled: !view },
+    { keys: [fmtKbd("mod+Backspace")], label: "Delete story", run: () => void remove(), disabled: !view },
     { keys: ["Esc"], label: "Cancel" },
   ]);
 
@@ -552,7 +553,7 @@
     square
     icon={Trash2}
     aria-label="Delete story"
-    {@attach tip("Delete story (⌘⌫)")}
+    {@attach tip(`Delete story (${fmtKbd("mod+Backspace")})`)}
     disabled={!view}
     onclick={remove}
   />
@@ -636,7 +637,7 @@
       <div class="foot">
         <div class="foot__row">
           <span class="meta next"
-            >{answered ? "Tell it again with R" : speech.off ? "Tell it as you would out loud" : "Say it with ⌘D, or type it"}</span
+            >{answered ? "Tell it again with R" : speech.off ? "Tell it as you would out loud" : `Say it with ${fmtKbd("mod+d")}, or type it`}</span
           >
           <Button
             variant={answered ? "primary" : "ghost"}
@@ -665,7 +666,7 @@
                 openedAt={speech.openedAt}
                 busy={reading !== null || speech.busy}
                 off={speech.off}
-                kbd="⌘D"
+                kbd={fmtKbd("mod+d")}
                 onclick={speak}
               />
               <Button

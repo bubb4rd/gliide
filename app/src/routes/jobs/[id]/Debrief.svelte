@@ -39,6 +39,7 @@
     type Round,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd, isModKey } from "$lib/platform";
   import { endedAgo, kindLabel } from "$lib/rounds";
   import { STATUS } from "$lib/status";
   import { Button, Card, Checkbox, GroupHead, Icon, Input, Textarea, Thinking, tip } from "$lib/ui";
@@ -317,7 +318,7 @@
           placeholder="Add a question they asked"
           aria-label="Add a question they asked"
           onkeydown={(e) => {
-            if (e.key === "Enter" && !e.metaKey) {
+            if (e.key === "Enter" && !isModKey(e)) {
               e.preventDefault();
               addQuestion();
             } else blurOnEscape(e);
@@ -349,7 +350,7 @@
               placeholder="Kafka consumer groups"
               aria-label="What you got stuck on"
               onkeydown={(e) => {
-                if (e.key === "Enter" && !e.metaKey) {
+                if (e.key === "Enter" && !isModKey(e)) {
                   e.preventDefault();
                   addStuck();
                   adding = "";
@@ -462,7 +463,7 @@
         </Card></div>
       {/if}
     </div>
-    <p class="meta foot">⌘⏎ saves · Esc leaves it for later</p>
+    <p class="meta foot">{fmtKbd("mod+Enter")} saves · Esc leaves it for later</p>
   {/if}
 </section>
 

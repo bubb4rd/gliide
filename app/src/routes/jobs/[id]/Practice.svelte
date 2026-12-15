@@ -37,6 +37,7 @@
     type SentLine,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd } from "$lib/platform";
   import { interviewer, kindLabel } from "$lib/rounds";
   import { Speech, spokenLine } from "$lib/speech.svelte";
   import {
@@ -252,12 +253,12 @@
       disabled: !answer.trim() || busy || speech.opening,
     },
     {
-      keys: ["⌘D"],
+      keys: [fmtKbd("mod+d")],
       label: speech.listening ? "Stop speaking" : "Speak your answer",
       run: speak,
       disabled: busy || speech.busy || !!speech.off,
     },
-    { keys: ["⌘J"], label: "Nudge", run: () => void askNudge(), disabled: busy },
+    { keys: [fmtKbd("mod+j")], label: "Nudge", run: () => void askNudge(), disabled: busy },
     { keys: ["N"], label: "Next question", run: () => void ask(next), disabled: busy },
     { keys: ["R"], label: "Ask it again", run: () => void ask(asked, true), disabled: busy },
     ...(saveable ? [{ keys: ["S"], label: "Save as story", run: () => void saveAsStory(saveable), disabled: saving }] : []),
@@ -365,9 +366,9 @@
     {#if answered && next}
       <span class="meta next">Next: “{next.text}”</span>
     {:else}
-      <span class="meta next">{speech.off ? "Answer as you would out loud" : "Say it with ⌘D, or type it"}</span>
+      <span class="meta next">{speech.off ? "Answer as you would out loud" : `Say it with ${fmtKbd("mod+d")}, or type it`}</span>
     {/if}
-    <Button variant="ghost" size="sm" icon={Lightbulb} kbd="⌘J" disabled={busy || !asked} onclick={() => askNudge()}
+    <Button variant="ghost" size="sm" icon={Lightbulb} kbd={fmtKbd("mod+j")} disabled={busy || !asked} onclick={() => askNudge()}
       >Nudge</Button
     >
     <Button variant="ghost" size="sm" icon={RotateCcw} kbd="R" disabled={busy} onclick={() => ask(asked, true)}
@@ -400,7 +401,7 @@
           openedAt={speech.openedAt}
           busy={busy || speech.busy}
           off={speech.off}
-          kbd="⌘D"
+          kbd={fmtKbd("mod+d")}
           onclick={speak}
         />
         <Button

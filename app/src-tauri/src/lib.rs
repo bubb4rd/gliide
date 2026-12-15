@@ -64,7 +64,7 @@ pub fn run() {
             tauri::async_runtime::spawn_blocking(move || responder.respond(logo::respond(&app, &path)));
         })
         .setup(|app| {
-            let dir = state::data_dir().ok_or("no data folder: HOME isn't set")?;
+            let dir = state::data_dir().ok_or("no app data folder available")?;
             let handle = app.handle().clone();
             let emit: state::Emit = Box::new(move |e| {
                 let _ = match e {

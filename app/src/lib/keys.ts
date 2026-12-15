@@ -10,10 +10,11 @@
 // A modal surface (a `Sheet`) registers with `{ modal: true }`: while one is open, only the newest modal's bindings
 // are asked, and nothing it doesn't bind reaches the screen under it, however recently the screen bound its keys.
 
+import { isMac } from "./platform";
+
 export type KeyHandler = (event: KeyboardEvent) => unknown;
 export type KeyBindings = Record<string, KeyHandler>;
 
-const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MODIFIERS = ["shift", "alt", "ctrl", "mod"] as const;
 
 /** A binding in one spelling: modifiers in a fixed order, then the key. */
@@ -31,8 +32,8 @@ function spell(e: KeyboardEvent): string {
   const mods: string[] = [];
   if (e.shiftKey && (letter || e.key.length > 1)) mods.push("shift");
   if (e.altKey) mods.push("alt");
-  if (MAC ? e.ctrlKey : false) mods.push("ctrl");
-  if (MAC ? e.metaKey : e.ctrlKey) mods.push("mod");
+  if (isMac ? e.ctrlKey : false) mods.push("ctrl");
+  if (isMac ? e.metaKey : e.ctrlKey) mods.push("mod");
   return [...mods, key].join("+");
 }
 

@@ -321,10 +321,17 @@ impl App {
                 AppError::new(
                     ErrorKind::Agent,
                     format!(
-                        "{} runs on {}, which gliide can't find on this Mac. Install it, set its path in Settings, \
+                        "{} runs on {}, which gliide can't find on {}. Install it, set its path in Settings, \
                          or choose another agent for it.",
                         feature.role().name(),
-                        route.agent.name()
+                        route.agent.name(),
+                        if cfg!(target_os = "macos") {
+                            "this Mac"
+                        } else if cfg!(target_os = "windows") {
+                            "this PC"
+                        } else {
+                            "this device"
+                        }
                     ),
                 )
             })?,

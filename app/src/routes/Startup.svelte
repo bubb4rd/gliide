@@ -25,6 +25,7 @@
     type UpdateStatus,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
+  import { deviceLabelCap, revealLabel } from "$lib/platform";
   import { shell } from "$lib/stores/shell.svelte";
   import { Badge, Button, Card, ReleaseNotes, Showcase, Toolbar } from "$lib/ui";
 
@@ -120,7 +121,7 @@
           <Card>
             <dl class="versions">
               <div class="version">
-                <dt>This Mac</dt>
+                <dt>{deviceLabelCap}</dt>
                 <dd class="num">gliide {update?.current ?? ""}</dd>
               </div>
               <div class="version">
@@ -151,7 +152,7 @@
       </div>
 
       <footer class="foot enter" style:--i="4">
-        <Button variant="ghost" size="sm" icon={FolderOpen} onclick={reveal}>Show in Finder</Button>
+        <Button variant="ghost" size="sm" icon={FolderOpen} onclick={reveal}>{revealLabel}</Button>
         <p class="meta detail">{problem.detail}</p>
         {#if note ?? update?.error}<p class="meta note" role="status">{note ?? update?.error}</p>{/if}
       </footer>

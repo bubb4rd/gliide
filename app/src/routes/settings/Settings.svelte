@@ -51,6 +51,7 @@
   } from "$lib/api";
   import { CATEGORY, COUNTRIES, EMPLOYMENT, SENIORITY, countryName } from "$lib/feed";
   import type { KeyBindings } from "$lib/keys";
+  import { deviceLabel, isMac, osLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { benchmark } from "$lib/stores/benchmark.svelte";
   import { feed } from "$lib/stores/feed.svelte";
@@ -101,14 +102,14 @@
       label: "Agents",
       icon: Bot,
       terms:
-        "your mix fastest best edits model time quality target who does what reading tailoring writing coaching set all models other model suggestions from bank-aware master only on this mac claude code codex antigravity path sign in check again",
+        `your mix fastest best edits model time quality target who does what reading tailoring writing coaching set all models other model suggestions from bank-aware master only on ${deviceLabel} claude code codex antigravity path sign in check again`,
     },
     {
       id: "benchmark",
       label: "Benchmark",
       icon: Gauge,
       terms:
-        "leaderboard score quality reliability speed typical time cost reference run this mac routes best per role kept edits",
+        `leaderboard score quality reliability speed typical time cost reference run ${deviceLabel} routes best per role kept edits`,
     },
     { id: "usage", label: "Usage", icon: ChartColumn, terms: "tokens cost model calls export csv" },
     {
@@ -121,8 +122,9 @@
       id: "feed",
       label: "Feed",
       icon: Rss,
-      terms:
-        "pull new postings while gliide is closed background launchd login items check against masters seniority employment category countries visa clearance place daily checks fit threshold",
+      terms: isMac
+        ? "pull new postings while gliide is closed background launchd login items check against masters seniority employment category countries visa clearance place daily checks fit threshold"
+        : "pull new postings check against masters seniority employment category countries visa clearance place daily checks fit threshold",
     },
     {
       id: "sources",
@@ -130,12 +132,16 @@
       icon: RadioTower,
       terms: "feed linkedin watchlist careers boards greenhouse lever ashby workday fantastic.jobs apify token",
     },
-    {
-      id: "notifications",
-      label: "Notifications",
-      icon: Bell,
-      terms: "interviews day before hour before debrief banners macos",
-    },
+    ...(isMac
+      ? [
+          {
+            id: "notifications" as SettingsPane,
+            label: "Notifications",
+            icon: Bell,
+            terms: "interviews day before hour before debrief banners macos",
+          },
+        ]
+      : []),
     { id: "export", label: "Export folder", icon: FolderOpen, terms: "pdfs applications.csv choose folder" },
     {
       id: "appearance",
@@ -187,7 +193,7 @@
       (v) => (feedView = v),
       (e) => console.error(`feed settings: ${appError(e).message}`),
     );
-    readPermission();
+    if (isMac) readPermission();
   });
 
   // ── Feed ──
@@ -310,7 +316,7 @@
 
   /** What macOS says of the pull while gliide is closed: read again on focus, as you may have allowed it meanwhile. */
   function readBackground() {
-    if (pane !== "feed" || !feedView) return;
+    if (!isMac || pane !== "feed" || !feedView) return;
     feedSettings().then(
       (v) => {
         if (feedView) feedView.background = v.background;
@@ -413,6 +419,7 @@
   });
 
   function readPermission() {
+    if (!isMac) return;
     notificationPermission().then(
       (p) => (permission = p),
       (e) => console.error(`notification permission: ${appError(e).message}`),
@@ -502,7 +509,7 @@
 <!-- What macOS allows can change in System Settings while gliide is away. -->
 <svelte:window
   onfocus={() => {
-    readPermission();
+    if (isMac) readPermission();
     readBackground();
   }}
 />
@@ -582,23 +589,25 @@
                     <Checkbox checked={fs.enabled} label="Pull new postings" onchange={(on) => saveFeed({ enabled: on })} />
                   </dd>
                 </div>
-                <div class="field field--detail">
-                  <dt>Pull while gliide is closed</dt>
-                  <dd class="toggle">
-                    <Checkbox
-                      checked={fs.background}
-                      label="Pull while gliide is closed"
-                      disabled={!fs.enabled || !backgroundPossible}
-                      onchange={(on) => saveFeed({ background: on })}
-                    />
-                  </dd>
-                  <dd class={["detail", heldBack && "detail--action"]}>
-                    <p class="hint">{backgroundLine}</p>
-                    {#if heldBack}
-                      <Button size="sm" icon={ExternalLink} onclick={openLogin}>Open Login Items</Button>
-                    {/if}
-                  </dd>
-                </div>
+                {#if isMac}
+                  <div class="field field--detail">
+                    <dt>Pull while gliide is closed</dt>
+                    <dd class="toggle">
+                      <Checkbox
+                        checked={fs.background}
+                        label="Pull while gliide is closed"
+                        disabled={!fs.enabled || !backgroundPossible}
+                        onchange={(on) => saveFeed({ background: on })}
+                      />
+                    </dd>
+                    <dd class={["detail", heldBack && "detail--action"]}>
+                      <p class="hint">{backgroundLine}</p>
+                      {#if heldBack}
+                        <Button size="sm" icon={ExternalLink} onclick={openLogin}>Open Login Items</Button>
+                      {/if}
+                    </dd>
+                  </div>
+                {/if}
                 <div class="field">
                   <dt>Check against</dt>
                   <dd>
@@ -840,6 +849,9 @@
           {/key}
         {/if}
       {:else if pane === "notifications"}
+        {#if !isMac}
+          <p class="lede">Round notifications aren’t available on {osLabel} yet. Up next still shows every round.</p>
+        {:else}
         <p class="lede">Banners from macOS, only for what you turn on.</p>
         {#if notify}
           <Card pad>
@@ -909,6 +921,7 @@
             </div>
           </Card>
         {/if}
+        {/if}
       {:else if pane === "export"}
         <p class="lede">Tailored PDFs and applications.csv go here.</p>
         <Card pad>
@@ -920,7 +933,7 @@
           </div>
         </Card>
       {:else if pane === "appearance"}
-        <p class="lede">Light is the default; System follows macOS. A backdrop paints the top of Home.</p>
+        <p class="lede">Light is the default; System follows {osLabel}. A backdrop paints the top of Home.</p>
         <Card pad>
           <div class="card">
           <dl class="fields">

@@ -14,6 +14,7 @@
   import Download from "@lucide/svelte/icons/download";
   import { appError, exportUsage, type Feature, type UsageDay, type UsageView, usage } from "$lib/api";
   import { AGENTS, makerIcon } from "$lib/agents";
+  import { deviceLabel, revealLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import {
     BarChart,
@@ -302,8 +303,8 @@
     exporting = true;
     try {
       await exportUsage(path);
-      const name = path.split("/").pop() ?? path;
-      toast(`Saved ${name}`, { action: { label: "Show in Finder", run: () => void revealItemInDir(path) } });
+      const name = path.split(/[\\/]/).pop() ?? path;
+      toast(`Saved ${name}`, { action: { label: revealLabel, run: () => void revealItemInDir(path) } });
     } catch (e) {
       toast(`Couldn’t save the usage: ${appError(e).message}`, { tone: "danger" });
     } finally {
@@ -445,7 +446,7 @@
       <p class="hint foot">
         Claude Code says what each call would cost at API prices; Codex and Antigravity report tokens only, so theirs is
         estimated from the labs’ list prices as of {fullDate.format(date(view.pricesAsOf))}.
-        {#if since}Kept since {fullDate.format(since)}, on this Mac only.{:else}Kept on this Mac only.{/if}
+        {#if since}Kept since {fullDate.format(since)}, on {deviceLabel} only.{:else}Kept on {deviceLabel} only.{/if}
       </p>
     {/if}
   </div>

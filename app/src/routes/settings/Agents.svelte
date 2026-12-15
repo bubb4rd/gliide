@@ -33,6 +33,7 @@
     usage,
   } from "$lib/api";
   import { AGENT_LIST, AGENTS, PRESETS, ROLES, type AgentInfo, type Preset } from "$lib/agents";
+  import { deviceLabel, deviceLabelCap, isMac } from "$lib/platform";
   import {
     alwaysValid,
     callsByRole,
@@ -213,7 +214,7 @@
 
   /** Where a position's time came from. */
   const sourceOf = (p: Position) =>
-    p.source === "thisMac" ? "This Mac’s runs" : p.source === "reference" ? "gliide’s reference" : "Your calls";
+    p.source === "thisMac" ? `${deviceLabelCap}’s runs` : p.source === "reference" ? "gliide’s reference" : "Your calls";
 
   function pointTip(role: Role, p: Position): TipData {
     const cur = sameRoute(p, routes[role]);
@@ -239,7 +240,7 @@
       note: w
         ? `${w.text}, so it can’t take ${lower(role)}.`
         : !app.lists(p.agent, p.model)
-          ? `${AGENTS[p.agent].name} doesn’t list it on this Mac.`
+          ? `${AGENTS[p.agent].name} doesn’t list it on ${deviceLabel}.`
           : cur
             ? `${nameOf(role)} runs here.`
             : `Choose it to run ${lower(role)} here.`,
@@ -410,7 +411,7 @@
     ];
     const w = agents.map((a) => why(a)).find(Boolean);
     const state = !w
-      ? "doesn’t list its model on this Mac"
+      ? `doesn’t list its model on ${deviceLabel}`
       : w.short === "not installed"
         ? "isn’t installed"
         : w.short === "off"
@@ -550,7 +551,7 @@
    * that's off goes on only once it's found and signed in.
    */
   function lockOf(info: AgentInfo, status: AgentStatus | null, on: boolean) {
-    if (status?.found === false) return `${info.name} isn’t installed on this Mac.`;
+    if (status?.found === false) return `${info.name} isn’t installed on ${deviceLabel}.`;
     const roles = rolesOn(info.id);
     if (roles.length) {
       const one = roles.length === 1;
@@ -558,7 +559,7 @@
     }
     if (on || ready(status)) return null;
     if (status?.signedIn === false)
-      return `Sign in to ${info.name} to turn it on. Run ${info.bin} in Terminal, then Check again.`;
+      return `Sign in to ${info.name} to turn it on. Run ${info.bin} in ${isMac ? "Terminal" : "a terminal"}, then Check again.`;
     return `Couldn’t check ${info.name}’s sign-in. Check again first.`;
   }
 
@@ -566,10 +567,12 @@
     openUrl(url).catch((e) => toast(`Couldn’t open ${url}: ${appError(e).message}`, { tone: "danger" }));
   }
 
-  /** "/Users/jane/.nvm/versions/node/v20.19.0/bin/claude" → "~/.nvm/…/bin/claude"; in full in its tooltip. */
+  /** Shortens a long home-relative path for display; full path stays in its tooltip. */
   function shortPath(path: string) {
-    const parts = path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").split("/");
-    return parts.length > 5 ? [...parts.slice(0, 2), "…", ...parts.slice(-2)].join("/") : parts.join("/");
+    const sep = path.includes("\\") ? "\\" : "/";
+    const normalized = path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~");
+    const parts = normalized.split(sep);
+    return parts.length > 5 ? [...parts.slice(0, 2), "…", ...parts.slice(-2)].join(sep) : parts.join(sep);
   }
 
   // ── Each agent's details: its path, behind the row's disclosure (one open at a time), then edited behind Change
@@ -795,7 +798,7 @@
         {/each}
         <div class="foot foot--row">
           <p class="meta">
-            Placed by the benchmark: this Mac’s runs where there are any, else gliide’s reference{view
+            Placed by the benchmark: {deviceLabel}’s runs where there are any, else gliide’s reference{view
               ? ` (${day(view.referenceDate)})`
               : ""}. Each line runs to twice its role’s target, so the targets line up; slower routes are counted at
             its end, and every route is in its role’s menu.
@@ -808,7 +811,7 @@
     <Card pad>
       <div class="card">
         <div class="head">
-          <p class="label" id="agents-list">On this Mac</p>
+          <p class="label" id="agents-list">On {deviceLabel}</p>
           <Button size="sm" variant="ghost" icon={RotateCw} disabled={checking} onclick={refreshAgents}>
             {checking ? "Checking…" : "Check again"}
           </Button>

@@ -19,6 +19,7 @@
   import { untrack } from "svelte";
   import Keyboard from "@lucide/svelte/icons/keyboard";
   import { bindKeys } from "$lib/keys";
+  import { fmtKbd } from "$lib/platform";
   import Button from "./Button.svelte";
   import Kbd from "./Kbd.svelte";
   import Popover from "./Popover.svelte";
@@ -92,7 +93,7 @@
     variant="ghost"
     size="sm"
     icon={Keyboard}
-    kbd="⌘K"
+    kbd={fmtKbd("mod+k")}
     popovertarget="{id}-menu"
     aria-haspopup="menu"
     aria-expanded={open}
