@@ -1,31 +1,8 @@
-//! A fake agent CLI: a shell script that records each call's arguments, stdin and the files its arguments name, then
-//! prints the reply queued for that call and exits with its status.
+//! A fake agent CLI: a tiny cross-platform helper binary (`tests/fake/bin.rs`) that records each call's arguments,
+//! stdin and the files its arguments name, then prints the reply queued for that call and exits with its status.
 #![allow(dead_code)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-
-const SCRIPT: &str = r#"#!/bin/sh
-dir="$(dirname "$0")"
-n=$(( $(cat "$dir/count" 2>/dev/null || echo 0) + 1 ))
-echo "$n" > "$dir/count"
-for a in "$@"; do printf '%s\n' "$a"; done > "$dir/args.$n"
-prev=""
-for a in "$@"; do
-  [ "$prev" = "--output-schema" ] && cp "$a" "$dir/schema.$n"
-  case "$a" in model_instructions_file=*)
-    p="${a#model_instructions_file=}"; p="${p#\"}"; p="${p%\"}"; cp "$p" "$dir/instructions.$n";;
-  esac
-  prev="$a"
-done
-cat > "$dir/stdin.$n"
-if [ -f "$dir/sleep" ]; then sleep "$(cat "$dir/sleep")"; fi
-reply="$dir/reply.$n"; [ -f "$reply" ] || reply="$dir/reply"
-cat "$reply"
-stderr="$dir/stderr"; [ -f "$stderr" ] && cat "$stderr" >&2
-status="$dir/status.$n"; [ -f "$status" ] || status="$dir/status"
-exit "$(cat "$status" 2>/dev/null || echo 0)"
-"#;
 
 pub struct Fake {
     dir: tempfile::TempDir,
@@ -36,9 +13,10 @@ impl Fake {
     /// A fake named `name` (`claude`, `codex`, `agy`).
     pub fn new(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join(name);
-        std::fs::write(&bin, SCRIPT).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir
+            .path()
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(env!("CARGO_BIN_EXE_fake-agent"), &bin).unwrap();
         Self { dir, bin }
     }
 

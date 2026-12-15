@@ -510,7 +510,7 @@ fn slug_or(id: &str, name: &str, fallback: &str) -> String {
 
 /// Lowercase letters, digits and single dashes (`Tools & Technologies` → `tools-technologies`); `fallback` when
 /// nothing is left.
-fn slug(s: &str, fallback: &str) -> String {
+pub(crate) fn slug(s: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars().flat_map(char::to_lowercase) {
         if c.is_ascii_alphanumeric() {
@@ -528,7 +528,7 @@ fn slug(s: &str, fallback: &str) -> String {
 }
 
 /// `base`, else `base-2`, `base-3`… the first that `taken` doesn't hold.
-fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(base) {
         return base.to_owned();
     }

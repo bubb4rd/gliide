@@ -305,6 +305,7 @@ mod tests {
             ("extract", crate::extract::SCHEMA),
             ("suggest", crate::suggest::SCHEMA),
             ("invite", crate::invite::SCHEMA),
+            ("home", crate::home::SCHEMA),
         ] {
             let schema = Schema::parse(text).unwrap();
             check(

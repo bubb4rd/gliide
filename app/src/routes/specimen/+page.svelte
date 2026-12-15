@@ -28,12 +28,13 @@
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import X from "@lucide/svelte/icons/x";
   import { AGENT_LIST, AGENTS, makerIcon } from "$lib/agents";
-  import type { Theme } from "$lib/api";
+  import type { HomeActionCard, Theme } from "$lib/api";
   import { bindKeys } from "$lib/keys";
   import { modelName } from "$lib/models";
   import { app } from "$lib/stores/app.svelte";
   import { theme } from "$lib/stores/theme.svelte";
   import {
+    ActionCard,
     AgentMark,
     Backdrop,
     Badge,
@@ -112,6 +113,111 @@
   import { FITS, LOGO, MCLEAN, OVER, PLANO, RIVERWOODS, WIDE_LOGO } from "./sample";
   import BenchOverview from "../settings/BenchOverview.svelte";
   import { benchSample } from "./bench";
+
+  // ── ActionCard specimen: every state, interactive accept / reject / tweak / undo ──
+  let demoCards = $state<HomeActionCard[]>([
+    {
+      id: "demo-1",
+      index: 1,
+      domain: "bank",
+      breadcrumb: "Experience › Certifications (New section)",
+      title: "Add AWS Certified Solutions Architect – Associate",
+      why: "Creates a Certifications section in your experience bank so any resume can include it.",
+      state: "pending",
+      destructive: false,
+      dependsOn: [],
+      lines: [
+        { kind: "add", label: "New section", text: "Certifications" },
+        { kind: "add", label: "Entry", text: "AWS Certified Solutions Architect – Associate · Amazon Web Services · Mar 2026" },
+      ],
+      tweakable: true,
+      editable: {
+        title: "AWS Certified Solutions Architect – Associate",
+        subtitle: "Amazon Web Services",
+        place: null,
+        dates: "Mar 2026",
+        url: "",
+        text: null,
+        items: null,
+        removeItems: null,
+        tags: null,
+      },
+      undoable: false,
+      route: "/bank",
+      resultNote: null,
+    },
+    {
+      id: "demo-2",
+      index: 2,
+      domain: "bank",
+      breadcrumb: "Experience › Skills (Languages)",
+      title: "Remove skills from bank",
+      why: "Removes PHP from Languages and cascades to every master resume that showed it.",
+      state: "pending",
+      destructive: true,
+      dependsOn: [],
+      lines: [{ kind: "remove", label: "Remove", text: "PHP" }],
+      tweakable: false,
+      editable: null,
+      undoable: false,
+      route: "/bank",
+      resultNote: null,
+    },
+    {
+      id: "demo-3",
+      index: 3,
+      domain: "master",
+      breadcrumb: "Resumes › Software Engineering",
+      title: "Show AWS Certified Solutions Architect – Associate on Software Engineering",
+      why: "Places the new certification below Education on your Software Engineering resume.",
+      state: "accepted",
+      destructive: false,
+      dependsOn: ["demo-1"],
+      lines: [
+        { kind: "add", label: "Include", text: "AWS Certified Solutions Architect – Associate" },
+        { kind: "context", label: "Placement", text: "After Education" },
+      ],
+      tweakable: false,
+      editable: null,
+      undoable: true,
+      route: "/masters",
+      resultNote: "Fits on 1 page",
+    },
+    {
+      id: "demo-4",
+      index: 4,
+      domain: "jobs",
+      breadcrumb: "Applications › Interview round",
+      title: "Save Technical round",
+      why: "Logs Tuesday's technical screen on Stripe.",
+      state: "rejected",
+      destructive: false,
+      dependsOn: [],
+      lines: [{ kind: "add", label: "Starts", text: "2026-12-16T14:00:00-06:00" }],
+      tweakable: false,
+      editable: null,
+      undoable: false,
+      route: null,
+      resultNote: null,
+    },
+    {
+      id: "demo-5",
+      index: 5,
+      domain: "stories",
+      breadcrumb: "Stories › STAR story",
+      title: "Save story “Zero-downtime Postgres migration”",
+      why: "Captures your migration story linked to Acme Widgets Co.",
+      state: "undone",
+      destructive: false,
+      dependsOn: [],
+      lines: [],
+      tweakable: false,
+      editable: null,
+      undoable: false,
+      route: null,
+      resultNote: "Undone",
+    },
+  ]);
 
   // ── Company photo: the job header's mark opens the panel; Paste sets the square logo, Choose file the wide one ──
   let logoOpen = $state(false);
@@ -2708,6 +2814,35 @@
         </div>
       </Card>
     </section>
+
+    <section class="group">
+      <h2 class="title">Action card</h2>
+      <p class="meta">Reviewable workspace proposals for the Home agent: pending, destructive, inline tweak, accepted (with undo), rejected and undone.</p>
+      <div class="action-cards">
+        {#each demoCards as c, i (c.id)}
+          <ActionCard
+            card={c}
+            onaccept={() => (demoCards[i] = { ...c, state: "accepted", undoable: true, resultNote: "Applied in specimen" })}
+            onreject={() => (demoCards[i] = { ...c, state: "rejected" })}
+            ontweak={(patch) => {
+              const title = patch.title ?? c.editable?.title ?? c.title;
+              const dates = patch.dates ?? c.editable?.dates ?? "";
+              demoCards[i] = {
+                ...c,
+                title: `Add ${title}`,
+                editable: c.editable ? { ...c.editable, ...patch } : null,
+                lines: [
+                  { kind: "add", label: "New section", text: "Certifications" },
+                  { kind: "add", label: "Entry", text: [title, patch.subtitle ?? c.editable?.subtitle, dates].filter(Boolean).join(" · ") },
+                ],
+              };
+            }}
+            onundo={() => (demoCards[i] = { ...c, state: "undone", undoable: false, resultNote: "Undone" })}
+            onopen={(r) => toast(`Would open ${r}`)}
+          />
+        {/each}
+      </div>
+    </section>
   </div>
 </div>
 
@@ -3211,5 +3346,10 @@
   }
   .tips .tile {
     justify-items: start;
+  }
+  .action-cards {
+    display: grid;
+    gap: var(--space-3);
+    max-width: var(--column-max);
   }
 </style>

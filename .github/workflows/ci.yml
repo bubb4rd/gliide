@@ -15,8 +15,11 @@ concurrency:
 
 jobs:
   check:
-    # Apple Silicon: the platform the app is built and tested on.
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 

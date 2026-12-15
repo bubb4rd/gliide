@@ -13,6 +13,8 @@
 
 html {
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
   font-family: var(--font-ui);
   font-size: var(--text-base);
   line-height: var(--leading-base);
@@ -34,6 +36,8 @@ html[data-vibrancy] {
 body {
   height: 100%;
   margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 ::selection {

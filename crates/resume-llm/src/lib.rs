@@ -14,6 +14,7 @@ pub mod cover;
 pub mod debrief;
 pub mod dig;
 pub mod extract;
+pub mod home;
 pub mod import;
 pub mod instruct;
 pub mod invite;

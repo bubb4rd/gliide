@@ -18,11 +18,16 @@
   import Archive from "@lucide/svelte/icons/archive";
   import CircleArrowDown from "@lucide/svelte/icons/circle-arrow-down";
   import FileText from "@lucide/svelte/icons/file-text";
+  import House from "@lucide/svelte/icons/house";
   import ListChecks from "@lucide/svelte/icons/list-checks";
-  import LayoutDashboard from "@lucide/svelte/icons/layout-dashboard";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
   import Palette from "@lucide/svelte/icons/palette";
+  import Pin from "@lucide/svelte/icons/pin";
   import Rss from "@lucide/svelte/icons/rss";
+  import Search from "@lucide/svelte/icons/search";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import SquarePen from "@lucide/svelte/icons/square-pen";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import {
     dismissWhatsNew,
     onNotification,
@@ -37,17 +42,64 @@
   import { app } from "$lib/stores/app.svelte";
   import { benchmark } from "$lib/stores/benchmark.svelte";
   import { feed } from "$lib/stores/feed.svelte";
+  import { home } from "$lib/stores/home.svelte";
   import { shell } from "$lib/stores/shell.svelte";
   import { jobFit } from "$lib/fit";
   import { STATUS } from "$lib/status";
   import { when } from "$lib/rounds";
-  import { AgentMark, CompanyMark, Nav, NavItem, ScoreBar, Toaster, Tooltips, WhatsNew, tip } from "$lib/ui";
+  import {
+    AgentMark,
+    Button,
+    CompanyMark,
+    GroupHead,
+    Icon,
+    Kbd,
+    Nav,
+    NavItem,
+    ScoreBar,
+    Toaster,
+    Tooltips,
+    WhatsNew,
+    tip,
+  } from "$lib/ui";
+  import QuickSearch from "./QuickSearch.svelte";
   import Startup from "./Startup.svelte";
   import Settings from "./settings/Settings.svelte";
 
   let { children }: { children: Snippet } = $props();
 
   const RECENT = 8;
+  const CHATS = 6;
+  const CHATS_KEY = "gliide-sidebar-chats-collapsed";
+  const RECENT_KEY = "gliide-sidebar-recent-collapsed";
+
+  let chatsCollapsed = $state(typeof localStorage !== "undefined" && localStorage.getItem(CHATS_KEY) === "1");
+  let recentCollapsed = $state(typeof localStorage !== "undefined" && localStorage.getItem(RECENT_KEY) === "1");
+  $effect(() => {
+    if (typeof localStorage !== "undefined") localStorage.setItem(CHATS_KEY, chatsCollapsed ? "1" : "0");
+  });
+  $effect(() => {
+    if (typeof localStorage !== "undefined") localStorage.setItem(RECENT_KEY, recentCollapsed ? "1" : "0");
+  });
+
+  /** Compact relative age for sidebar chat rows ("2m", "3h", "2d", "Nov 5"). */
+  function shortAge(iso: string): string {
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms) || ms < 60_000) return "now";
+    const mins = Math.floor(ms / 60_000);
+    if (mins < 60) return `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h`;
+    const days = Math.floor(hours / 24);
+    if (days < 7) return `${days}d`;
+    return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function newChat() {
+    shell.sidebarOpen = false;
+    home.reset();
+    void goto("/");
+  }
   /** A job's model call in flight, as its row in Recent says it. */
   const BUSY: Record<Stage, string> = {
     extracting: "Reading…",
@@ -108,6 +160,7 @@
           .then(() => void showWhatsNew())
           .finally(() => (ready = true));
         void feed.refresh();
+        void home.refreshThreads();
         // A round's banner clicked: its job (or its debrief). A benchmark run's status: the rail's count.
         stops = Promise.all([
           feed.listen(),
@@ -151,6 +204,8 @@
   $effect(() =>
     bindKeys({
       "mod+,": () => shell.openSettings(),
+      "mod+n": () => newChat(),
+      "mod+k": () => void (home.searchOpen = !home.searchOpen),
       Escape: () => {
         if (!shell.sidebarOpen) return false;
         shell.sidebarOpen = false;
@@ -160,7 +215,10 @@
 
   const SETUP = "/welcome";
   const path = $derived<string>(page.url.pathname);
-  const releaseShown = $derived(release !== null && path === "/");
+  const activeThreadId = $derived<string | null>(
+    path === "/" ? (page.url.searchParams.get("thread") ?? home.active?.thread.id ?? null) : null,
+  );
+  const releaseShown = $derived(release !== null && path === "/" && !activeThreadId);
   // Esc closes it, after anything newer that takes Esc first (a field, a menu, the Settings sheet).
   $effect(() => (releaseShown ? bindKeys({ Escape: dismissRelease }) : undefined));
   const within = (href: string) => path === href || path.startsWith(`${href}/`);
@@ -221,8 +279,29 @@
     <aside class={["sidebar", shell.sidebarOpen && "sidebar--open"]} aria-label="Sidebar">
       <div class="sidebar__top" data-tauri-drag-region></div>
 
+      <div class="sidebar__tools">
+        <button
+          type="button"
+          class="search-trigger"
+          aria-haspopup="dialog"
+          onclick={() => (home.searchOpen = true)}
+        >
+          <Icon icon={Search} size={14} />
+          <span class="search-trigger__label">Search…</span>
+          <Kbd>⌘K</Kbd>
+        </button>
+        <Button
+          variant="ghost"
+          square
+          icon={SquarePen}
+          aria-label="New chat"
+          onclick={newChat}
+          {@attach tip("New chat (⌘N)")}
+        />
+      </div>
+
       <Nav label="Main">
-        <NavItem href="/" icon={LayoutDashboard} current={path === "/"}>Overview</NavItem>
+        <NavItem href="/" icon={House} current={path === "/" && !activeThreadId}>Home</NavItem>
         <NavItem
           href="/applications"
           icon={ListChecks}
@@ -238,54 +317,93 @@
         <NavItem href="/masters" icon={FileText} current={within("/masters")}>Resumes</NavItem>
       </Nav>
 
-      {#if app.jobs.length}
-        <section class="recent" aria-labelledby="recent-label">
-          <h2 class="label" id="recent-label">Recent</h2>
-          <Nav label="Recent jobs">
-            {#each app.jobs.slice(0, RECENT) as job (job.id)}
-              {@const due = debriefsDue.has(job.id)}
-              {@const round = due ? undefined : nextRounds.get(job.id)}
-              {@const status = due
-                ? { label: "Debrief", tone: "accent" as const }
-                : job.status
-                  ? round
-                    ? { ...STATUS[job.status], label: `${STATUS[job.status].label} · ${round}` }
-                    : STATUS[job.status]
-                  : null}
-              {@const fit = jobFit(job, app.applications)}
-              {@const call = app.calls.find((c) => c.job === job.id)}
-              {@const busy = call ? BUSY[call.stage] : null}
-              {@const word = busy ?? status?.label}
-              <!-- A status with a time leaves the role too little room at 232px: it takes the line alone. -->
-              <NavItem
-                href="/jobs/{job.id}"
-                quiet
-                current={path === `/jobs/${job.id}`}
-                sub={round && !busy ? "" : job.role}
-                {status}
-                {busy}
-                {@attach tip(`${job.company} · ${job.role}${word ? ` · ${word}` : ""}`)}
-              >
-                {#snippet lead()}<CompanyMark size={28} src={app.logos[job.companyKey]} />{/snippet}
-                {#snippet trailing()}
-                  {#if fit}
-                    <ScoreBar
-                      bar={false}
-                      now={fit.now}
-                      projected={fit.projected}
-                      onFile={fit.onFile}
-                      rescoring={call?.stage === "extracting" || call?.stage === "suggesting"}
-                    />
-                  {/if}
-                {/snippet}
-                {job.company}
-              </NavItem>
-            {/each}
-          </Nav>
-        </section>
-      {:else}
-        <div class="recent"></div>
-      {/if}
+      <div class="lists">
+        {#if home.threads.length}
+          <section class="group" aria-label="Chats">
+            <GroupHead label="Chats" meta={`${home.threads.length}`} bind:collapsed={chatsCollapsed} />
+            {#if !chatsCollapsed}
+              <Nav label="Chats">
+                {#each home.threads.slice(0, CHATS) as thread (thread.id)}
+                  <div class="chat-row">
+                    <NavItem
+                      href="/?thread={encodeURIComponent(thread.id)}"
+                      icon={thread.pinned ? Pin : MessageSquare}
+                      quiet
+                      current={activeThreadId === thread.id}
+                      meta={shortAge(thread.updatedAt)}
+                      {@attach tip(thread.title)}
+                    >
+                      {thread.title}
+                    </NavItem>
+                    <button
+                      type="button"
+                      class="chat-row__delete"
+                      aria-label="Delete chat {thread.title}"
+                      onclick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void home.remove(thread.id);
+                      }}
+                      {@attach tip("Delete chat")}
+                    >
+                      <Icon icon={Trash2} size={12} />
+                    </button>
+                  </div>
+                {/each}
+              </Nav>
+            {/if}
+          </section>
+        {/if}
+
+        {#if app.jobs.length}
+          <section class="group" aria-label="Recent jobs">
+            <GroupHead label="Recent jobs" meta={`${app.jobs.length}`} bind:collapsed={recentCollapsed} />
+            {#if !recentCollapsed}
+              <Nav label="Recent jobs">
+                {#each app.jobs.slice(0, RECENT) as job (job.id)}
+                  {@const due = debriefsDue.has(job.id)}
+                  {@const round = due ? undefined : nextRounds.get(job.id)}
+                  {@const status = due
+                    ? { label: "Debrief", tone: "accent" as const }
+                    : job.status
+                      ? round
+                        ? { ...STATUS[job.status], label: `${STATUS[job.status].label} · ${round}` }
+                        : STATUS[job.status]
+                      : null}
+                  {@const fit = jobFit(job, app.applications)}
+                  {@const call = app.calls.find((c) => c.job === job.id)}
+                  {@const busy = call ? BUSY[call.stage] : null}
+                  {@const word = busy ?? status?.label}
+                  <!-- A status with a time leaves the role too little room at 232px: it takes the line alone. -->
+                  <NavItem
+                    href="/jobs/{job.id}"
+                    quiet
+                    current={path === `/jobs/${job.id}`}
+                    sub={round && !busy ? "" : job.role}
+                    {status}
+                    {busy}
+                    {@attach tip(`${job.company} · ${job.role}${word ? ` · ${word}` : ""}`)}
+                  >
+                    {#snippet lead()}<CompanyMark size={28} src={app.logos[job.companyKey]} />{/snippet}
+                    {#snippet trailing()}
+                      {#if fit}
+                        <ScoreBar
+                          bar={false}
+                          now={fit.now}
+                          projected={fit.projected}
+                          onFile={fit.onFile}
+                          rescoring={call?.stage === "extracting" || call?.stage === "suggesting"}
+                        />
+                      {/if}
+                    {/snippet}
+                    {job.company}
+                  </NavItem>
+                {/each}
+              </Nav>
+            {/if}
+          </section>
+        {/if}
+      </div>
 
       <div class="foot">
         <Nav label="App">
@@ -321,6 +439,7 @@
   <main class="main">
     {#if problem}<Startup {problem} />{:else if ready}{@render children()}{/if}
     {#if ready && !problem && shell.settings}<Settings />{/if}
+    {#if ready && !problem && home.searchOpen}<QuickSearch />{/if}
     <Toaster />
     <Tooltips />
     {#if release && releaseShown}
@@ -350,8 +469,10 @@
   .window {
     display: grid;
     grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-    height: 100vh;
+    grid-template-rows: minmax(0, 1fr);
+    height: 100%;
     overflow: hidden;
+    overscroll-behavior: none;
   }
   .window--compact {
     grid-template-columns: minmax(0, 1fr);
@@ -359,14 +480,57 @@
 
   .sidebar {
     display: grid;
-    grid-template-rows: var(--toolbar-height) auto minmax(0, 1fr) auto;
+    grid-template-rows: var(--toolbar-height) auto auto minmax(0, 1fr) auto;
     grid-template-columns: minmax(0, 1fr);
-    gap: var(--space-4);
+    gap: var(--space-2);
     min-width: 0;
+    min-height: 0;
+    overflow: hidden;
     padding: 0 var(--space-3) var(--space-3);
     background: var(--sidebar);
     box-shadow: inset -1px 0 0 var(--line);
     user-select: none;
+  }
+  .sidebar__tools {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    min-width: 0;
+  }
+  .search-trigger {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: var(--space-1-5);
+    min-width: 0;
+    height: var(--control-md);
+    padding: 0 var(--space-1-5) 0 var(--space-2);
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: var(--sunken);
+    box-shadow: var(--shadow-border);
+    color: var(--ink-3);
+    font: inherit;
+    text-align: start;
+    cursor: default;
+    transition: background-color var(--dur-instant) var(--ease-out);
+  }
+  .search-trigger__label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .search-trigger:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-border), var(--focus-ring);
+  }
+  @media (hover: hover) {
+    .search-trigger:hover {
+      background: var(--hover);
+      color: var(--ink-2);
+    }
   }
   /* Under 960px: a sheet over the content, opaque, shown from the toolbar's toggle. */
   .window--compact .sidebar {
@@ -392,16 +556,67 @@
     background: transparent;
   }
 
-  .recent {
+  .lists {
     display: grid;
     align-content: start;
-    gap: var(--space-1);
+    gap: var(--space-2);
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
+    scrollbar-width: none;
   }
-  .recent .label {
-    padding: var(--space-2) var(--space-2) 0;
+  .lists::-webkit-scrollbar {
+    display: none;
+  }
+  .lists :global(.group-head) {
+    padding: var(--space-1-5) var(--space-2) var(--space-0-5);
+  }
+  .group {
+    display: grid;
+    gap: var(--space-0-5);
+    min-width: 0;
+  }
+  .chat-row {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+  }
+  .chat-row__delete {
+    position: absolute;
+    inset-inline-end: var(--space-1);
+    inset-block: 0;
+    margin-block: auto;
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: var(--surface);
+    color: var(--ink-3);
+    opacity: 0;
+    pointer-events: none;
+    cursor: default;
+    transition: opacity var(--dur-instant) var(--ease-out), color var(--dur-instant) var(--ease-out);
+  }
+  .chat-row__delete:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+  .chat-row:focus-within .chat-row__delete {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  @media (hover: hover) {
+    .chat-row:hover .chat-row__delete {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .chat-row__delete:hover {
+      color: var(--danger);
+      background: var(--danger-soft);
+    }
   }
 
   .foot {

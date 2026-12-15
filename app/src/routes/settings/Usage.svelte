@@ -46,6 +46,7 @@
     suggestions: "Suggesting edits",
     rewrite: "Rewriting lines",
     chat: "Chat",
+    "home-chat": "Home chat",
     "cover-letter": "Cover letter",
     import: "Importing resumes",
     invite: "Reading invites",

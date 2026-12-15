@@ -455,14 +455,17 @@ pub async fn blocking<T: Send + 'static>(
 }
 
 fn default_settings() -> Settings {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let export_dir = dirs::document_dir()
+        .map(|d| d.join("Resumes"))
+        .or_else(|| dirs::home_dir().map(|h| h.join("Documents").join("Resumes")))
+        .unwrap_or_else(|| PathBuf::from("Resumes"));
     Settings {
         theme: Theme::Light,
         backdrop: Backdrop::None,
         suggestions_from: Mode::BankAware,
         routes: Routes::default(),
         agents: AgentsSettings::default(),
-        export_dir: home.join("Documents/Resumes").display().to_string(),
+        export_dir: export_dir.display().to_string(),
         onboarded: false,
         notifications: Notifications::default(),
         check_updates: true,

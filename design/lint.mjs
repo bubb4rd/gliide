@@ -5,8 +5,9 @@
 
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, relative, basename, extname } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TOKENS = join(ROOT, "design/tokens.css");
 const EXTS = new Set([".css", ".svelte", ".html"]);
 const SKIP_DIRS = new Set(["node_modules", "dist", "build", "target", ".svelte-kit", "fonts"]);

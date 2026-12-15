@@ -10,6 +10,7 @@ import type { AgentStatus } from "./bindings/AgentStatus";
 import type { AppError } from "./bindings/AppError";
 import type { ApplicationRow } from "./bindings/ApplicationRow";
 import type { AppStatus } from "./bindings/AppStatus";
+import type { BankEdit } from "./bindings/BankEdit";
 import type { BenchEstimate } from "./bindings/BenchEstimate";
 import type { BenchmarkView } from "./bindings/BenchmarkView";
 import type { BenchPlan } from "./bindings/BenchPlan";
@@ -35,6 +36,10 @@ import type { FolderPdf } from "./bindings/FolderPdf";
 import type { FolderView } from "./bindings/FolderView";
 import type { Heard } from "./bindings/Heard";
 import type { Hearing } from "./bindings/Hearing";
+import type { HomeActionPatch } from "./bindings/HomeActionPatch";
+import type { HomeMention } from "./bindings/HomeMention";
+import type { HomeThreadRow } from "./bindings/HomeThreadRow";
+import type { HomeThreadView } from "./bindings/HomeThreadView";
 import type { ImportChoices } from "./bindings/ImportChoices";
 import type { ImportView } from "./bindings/ImportView";
 import type { Instructed } from "./bindings/Instructed";
@@ -47,6 +52,9 @@ import type { LiveSession } from "./bindings/LiveSession";
 import type { LiveTakenBack } from "./bindings/LiveTakenBack";
 import type { LogoRow } from "./bindings/LogoRow";
 import type { LogoSource } from "./bindings/LogoSource";
+import type { MasterEdit } from "./bindings/MasterEdit";
+import type { MasterExported } from "./bindings/MasterExported";
+import type { MasterPreview } from "./bindings/MasterPreview";
 import type { NotificationPermission } from "./bindings/NotificationPermission";
 import type { Nudge } from "./bindings/Nudge";
 import type { Place } from "./bindings/Place";
@@ -86,6 +94,7 @@ export type * from "./bindings/ApplicationRow";
 export type * from "./bindings/AppStatus";
 export type * from "./bindings/Backdrop";
 export type * from "./bindings/BackgroundStatus";
+export type * from "./bindings/BankEdit";
 export type * from "./bindings/BankSummary";
 export type * from "./bindings/BenchEstimate";
 export type * from "./bindings/BenchHistory";
@@ -112,6 +121,7 @@ export type * from "./bindings/ChangeState";
 export type * from "./bindings/ChangeView";
 export type * from "./bindings/ChipState";
 export type * from "./bindings/ComponentView";
+export type * from "./bindings/ContactItem";
 export type * from "./bindings/CoverPart";
 export type * from "./bindings/CoverView";
 export type * from "./bindings/CustomEdit";
@@ -153,6 +163,19 @@ export type * from "./bindings/FolderView";
 export type * from "./bindings/GapView";
 export type * from "./bindings/Heard";
 export type * from "./bindings/Hearing";
+export type * from "./bindings/HomeActionCard";
+export type * from "./bindings/HomeActionDomain";
+export type * from "./bindings/HomeActionPatch";
+export type * from "./bindings/HomeActionState";
+export type * from "./bindings/HomeDiffKind";
+export type * from "./bindings/HomeDiffLine";
+export type * from "./bindings/HomeMention";
+export type * from "./bindings/HomeMentionKind";
+export type * from "./bindings/HomePreviewSnapshot";
+export type * from "./bindings/HomeSkipped";
+export type * from "./bindings/HomeThreadRow";
+export type * from "./bindings/HomeThreadView";
+export type * from "./bindings/HomeTurnView";
 export type * from "./bindings/ImportChoices";
 export type * from "./bindings/ImportContact";
 export type * from "./bindings/ImportEntry";
@@ -175,7 +198,11 @@ export type * from "./bindings/LiveTurn";
 export type * from "./bindings/LiveTurnKind";
 export type * from "./bindings/LogoRow";
 export type * from "./bindings/LogoSource";
+export type * from "./bindings/MasterBulletPick";
 export type * from "./bindings/MasterChoice";
+export type * from "./bindings/MasterEdit";
+export type * from "./bindings/MasterExported";
+export type * from "./bindings/MasterPreview";
 export type * from "./bindings/MasterRef";
 export type * from "./bindings/MasterRow";
 export type * from "./bindings/Mismatch";
@@ -213,6 +240,7 @@ export type * from "./bindings/SameEntry";
 export type * from "./bindings/ScoreView";
 export type * from "./bindings/SearchCursor";
 export type * from "./bindings/SearchResults";
+export type * from "./bindings/SectionKindDto";
 export type * from "./bindings/SectionRow";
 export type * from "./bindings/SentFrom";
 export type * from "./bindings/SentLine";
@@ -324,6 +352,50 @@ export const editEntry = (entry: string, edit: EntryEdit, preview: string | null
   invoke<EntryView>("edit_entry", { entry, edit, preview });
 export const setMasterOptions = (master: string, template: string, pageLimit: number) =>
   invoke<Library>("set_master_options", { master, template, pageLimit });
+/** Applies a whole-bank edit (new section, skills line/items, summary, contact) as a new bank revision. */
+export const editBank = (edit: BankEdit) => invoke<Library>("edit_bank", { edit });
+/** Creates a new master resume track (blank or cloned from `copyFrom`). */
+export const createMaster = (
+  title: string,
+  template: string | null = null,
+  pageLimit = 1,
+  copyFrom: string | null = null,
+) => invoke<Library>("create_master", { title, template, pageLimit, copyFrom });
+/** Edits a master resume's selections and ordering directly without tailoring to a job posting. */
+export const editMaster = (master: string, edit: MasterEdit) => invoke<Library>("edit_master", { master, edit });
+/** Renders a master resume directly to SVG pages for live preview without a job posting. */
+export const previewMaster = (master: string) => invoke<MasterPreview>("preview_master", { master });
+/** Exports a master resume directly to PDF in the export folder without tailoring to a job posting. */
+export const exportMasterPdf = (master: string) => invoke<MasterExported>("export_master_pdf", { master });
+
+// ── Home workspace agent chat ──
+/** Every Home chat thread, pinned first, then newest updated first. */
+export const homeThreads = () => invoke<HomeThreadRow[]>("home_threads");
+/** One Home chat thread with all turns and optional live Typst Desk preview. */
+export const homeThread = (thread: string) => invoke<HomeThreadView>("home_thread", { thread });
+/** Creates an empty Home chat thread. */
+export const homeCreateThread = () => invoke<HomeThreadRow>("home_create_thread");
+export const homeRenameThread = (thread: string, title: string) =>
+  invoke<HomeThreadRow>("home_rename_thread", { thread, title });
+export const homePinThread = (thread: string, pinned: boolean) =>
+  invoke<HomeThreadRow>("home_pin_thread", { thread, pinned });
+export const homeDeleteThread = (thread: string) => invoke<HomeThreadRow[]>("home_delete_thread", { thread });
+export const homeSearchThreads = (query: string) => invoke<HomeThreadRow[]>("home_search_threads", { query });
+/** Sends a prompt to the Home agent (creates a thread when `thread` is null); emits `progress` (`home:<id>`). */
+export const homeSend = (thread: string | null, message: string, mentions: HomeMention[] = []) =>
+  invoke<HomeThreadView>("home_send", { thread, message, mentions });
+/** Accepts selected pending action cards (or all pending cards when `cards` is empty) in dependency order. */
+export const homeAccept = (turn: string, cards: string[] = []) =>
+  invoke<HomeThreadView>("home_accept", { turn, cards });
+/** Rejects selected pending action cards (or all pending cards when `cards` is empty). */
+export const homeReject = (turn: string, cards: string[] = []) =>
+  invoke<HomeThreadView>("home_reject", { turn, cards });
+/** Applies inline `Tweak [T]` field edits to a pending card and refreshes live preview. */
+export const homeTweak = (turn: string, card: string, patch: HomeActionPatch) =>
+  invoke<HomeThreadView>("home_tweak", { turn, card, patch });
+/** Undoes accepted action cards (or all accepted undoable cards on the turn when `cards` is empty). */
+export const homeUndo = (turn: string, cards: string[] = []) =>
+  invoke<HomeThreadView>("home_undo", { turn, cards });
 
 // ── The export folder ──
 /** The export folder's PDFs, newest first. */

@@ -8,6 +8,7 @@ export type SettingsPane =
   | "agents"
   | "benchmark"
   | "usage"
+  | "activity"
   | "feed"
   | "sources"
   | "notifications"

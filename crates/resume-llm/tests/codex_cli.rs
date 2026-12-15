@@ -1,5 +1,4 @@
 //! `CodexCli` against a fake `codex` (`fake::Fake`) printing `codex exec --json` events.
-#![cfg(unix)]
 
 mod fake;
 

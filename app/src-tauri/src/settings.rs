@@ -1,6 +1,5 @@
 //! Settings and the agents' status.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,7 +7,6 @@ use std::time::Duration;
 
 use resume_llm::AgentKind;
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::dto::{AgentStatus, ModelOption, Role, Settings};
 use crate::error::{AppError, Result};
@@ -274,10 +272,10 @@ impl Ran {
 async fn run(bin: &Path, args: &[&str]) -> Option<Ran> {
     let cwd = std::env::temp_dir().join("resume-llm");
     std::fs::create_dir_all(&cwd).ok()?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = AgentKind::command(bin);
     cmd.args(args)
         .current_dir(cwd)
-        .env("PATH", path_with(bin))
+        .env("PATH", AgentKind::path_with(bin))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -291,16 +289,6 @@ async fn run(bin: &Path, args: &[&str]) -> Option<Ran> {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
-}
-
-/// `PATH` with the binary's folder first, so an nvm install's `node` shebang resolves (as `resume_llm` runs it).
-fn path_with(bin: &Path) -> OsString {
-    let mut dirs: Vec<PathBuf> = bin.parent().map(Path::to_path_buf).into_iter().collect();
-    match std::env::var_os("PATH") {
-        Some(path) => dirs.extend(std::env::split_paths(&path)),
-        None => dirs.extend(["/usr/bin", "/bin"].map(PathBuf::from)),
-    }
-    std::env::join_paths(dirs).unwrap_or_default()
 }
 
 /// `pro` → `Pro`.

@@ -20,6 +20,7 @@
   import { onMount, tick } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import ActivityIcon from "@lucide/svelte/icons/activity";
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
   import CalendarClock from "@lucide/svelte/icons/calendar-clock";
@@ -70,6 +71,7 @@
     tip,
     toast,
   } from "$lib/ui";
+  import Activity from "./Activity.svelte";
   import Agents from "./Agents.svelte";
   import Benchmark from "./Benchmark.svelte";
   import Usage from "./Usage.svelte";
@@ -110,6 +112,12 @@
     },
     { id: "usage", label: "Usage", icon: ChartColumn, terms: "tokens cost model calls export csv" },
     {
+      id: "activity",
+      label: "Activity",
+      icon: ActivityIcon,
+      terms: "postings applications interviews active days average fit points tailoring heatmap",
+    },
+    {
       id: "feed",
       label: "Feed",
       icon: Rss,
@@ -133,7 +141,7 @@
       id: "appearance",
       label: "Appearance",
       icon: Palette,
-      terms: "theme light dark system overview backdrop meadow tokyo sakura",
+      terms: "theme light dark system home backdrop meadow tokyo sakura",
     },
     { id: "about", label: "About", icon: Info, terms: "version updates check now restart to update" },
   ];
@@ -552,6 +560,11 @@
           you used, not your bill.
         </p>
         <Usage />
+      {:else if pane === "activity"}
+        <p class="lede">
+          Postings added and applications sent, your average fit, and your daily pace over the last 26 weeks.
+        </p>
+        <Activity />
       {:else if pane === "feed" || pane === "sources"}
         {#if fs && feedView}
           {#key feedResets}
@@ -907,7 +920,7 @@
           </div>
         </Card>
       {:else if pane === "appearance"}
-        <p class="lede">Light is the default; System follows macOS. A backdrop paints the top of the Overview.</p>
+        <p class="lede">Light is the default; System follows macOS. A backdrop paints the top of Home.</p>
         <Card pad>
           <div class="card">
           <dl class="fields">
@@ -916,12 +929,12 @@
               <dd><Segmented options={THEMES} value={s.theme} label="Theme" onchange={setTheme} /></dd>
             </div>
             <div class="field">
-              <dt>Overview backdrop</dt>
+              <dt>Home backdrop</dt>
               <dd>
                 <Segmented
                   options={BACKDROPS}
                   value={s.backdrop}
-                  label="Overview backdrop"
+                  label="Home backdrop"
                   onchange={(b) => save({ backdrop: b })}
                 />
               </dd>

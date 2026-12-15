@@ -15,6 +15,7 @@ pub mod error;
 pub mod export;
 pub mod feed;
 pub mod folder;
+pub mod home_chat;
 mod ics;
 pub mod import;
 pub mod jobs;
@@ -112,6 +113,23 @@ pub fn run() {
             commands::entry,
             commands::edit_entry,
             commands::set_master_options,
+            commands::edit_bank,
+            commands::create_master,
+            commands::edit_master,
+            commands::preview_master,
+            commands::export_master_pdf,
+            commands::home_threads,
+            commands::home_thread,
+            commands::home_create_thread,
+            commands::home_rename_thread,
+            commands::home_pin_thread,
+            commands::home_delete_thread,
+            commands::home_search_threads,
+            commands::home_send,
+            commands::home_accept,
+            commands::home_reject,
+            commands::home_tweak,
+            commands::home_undo,
             commands::folder,
             commands::folder_pdf,
             commands::jobs,
