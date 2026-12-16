@@ -6,6 +6,7 @@
 //! or only show the posting in a browser, end in an error that says to paste the text instead.
 
 mod boards;
+mod browser;
 pub mod fantastic;
 pub mod feed;
 mod fetch;
@@ -24,6 +25,7 @@ use std::time::{Duration, SystemTime};
 use resume_core::salary::Salary;
 use resume_core::{Method, Posting};
 
+pub use browser::{BrowserCapture, BrowserMeta, from_browser};
 pub use fetch::{Fetcher, HttpFetcher, Response};
 use link::Link;
 

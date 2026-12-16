@@ -5,6 +5,7 @@
 
 pub mod background;
 pub mod benchmark;
+pub mod clip;
 mod commands;
 pub mod cover;
 pub mod debrief;
@@ -72,6 +73,7 @@ pub fn run() {
                     Event::Progress(p) => handle.emit("progress", p),
                     Event::Feed(s) => handle.emit("feed", s),
                     Event::Benchmark(s) => handle.emit("benchmark", s),
+                    Event::Clip(j) => handle.emit("clip", j),
                 };
             });
             let state = match App::open(&dir, emit) {
@@ -81,6 +83,16 @@ pub fn run() {
             let warm = Arc::clone(&state);
             std::thread::spawn(move || warm.warm());
             tauri::async_runtime::spawn(feed::schedule(Arc::clone(&state)));
+            let bridge = Arc::new(clip::ClipBridge::new(app.package_info().version.to_string()));
+            let bridge_boot = Arc::clone(&bridge);
+            let bridge_app = Arc::clone(&state);
+            let bridge_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                bridge_boot
+                    .reconcile(bridge_app, clip::focus_handle(bridge_handle))
+                    .await;
+            });
+            app.manage(bridge);
             app.manage(state);
             app.manage(state::Startup(None));
             app.manage(update::Updates::new(app.package_info().version.to_string()));
@@ -94,6 +106,8 @@ pub fn run() {
             commands::agent_statuses,
             commands::get_settings,
             commands::set_settings,
+            commands::extension_bridge_status,
+            commands::regenerate_extension_token,
             commands::models,
             commands::notification_permission,
             commands::request_notifications,

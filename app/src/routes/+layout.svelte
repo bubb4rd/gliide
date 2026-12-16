@@ -30,6 +30,7 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import {
     dismissWhatsNew,
+    onClip,
     onNotification,
     startupProblem,
     whatsNew,
@@ -162,12 +163,16 @@
           .finally(() => (ready = true));
         void feed.refresh();
         void home.refreshThreads();
-        // A round's banner clicked: its job (or its debrief). A benchmark run's status: the rail's count.
+        // A round's banner clicked: its job (or its debrief). A browser clip: prepend and open its job.
         stops = Promise.all([
           feed.listen(),
           app.listen(),
           benchmark.listen(),
           onNotification((to) => void goto(to)),
+          onClip((job) => {
+            app.acceptClip(job);
+            if (!app.setupDue) void goto(`/jobs/${job.id}`);
+          }),
         ]);
       });
     return () => {

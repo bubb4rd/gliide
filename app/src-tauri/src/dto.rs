@@ -349,6 +349,48 @@ impl StoredAgents {
     }
 }
 
+/// Browser helper extension local loopback bridge settings (`docs/browser-extension.md`).
+/// Off by default (opt-in) and strictly local to this device (never synced to GitHub).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExtensionSettings {
+    /// Listen on `127.0.0.1` for job clips from the browser extension; off until turned on.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bring gliide's window to front when a posting arrives from the extension.
+    #[serde(default = "on")]
+    pub focus_window: bool,
+    /// Require a matching `X-Gliide-Token` header on `POST /v1/clip`.
+    #[serde(default)]
+    pub require_token: bool,
+    /// Local secret token (auto-generated when `require_token` is enabled or regenerated).
+    #[serde(default)]
+    pub token: String,
+}
+
+impl Default for ExtensionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_window: true,
+            require_token: false,
+            token: String::new(),
+        }
+    }
+}
+
+/// Live status of the local browser extension loopback bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExtensionBridgeStatus {
+    pub enabled: bool,
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -368,6 +410,8 @@ pub struct Settings {
     /// Look for a newer release at launch and once a day (release builds; Settings → About).
     pub check_updates: bool,
     pub notifications: Notifications,
+    /// Opt-in local loopback bridge for the browser helper extension.
+    pub extension: ExtensionSettings,
 }
 
 impl Settings {
@@ -395,6 +439,7 @@ impl Settings {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSettings {
+    #[serde(default)]
     theme: Theme,
     /// Settings saved before backdrops existed have none.
     #[serde(default)]
@@ -410,16 +455,18 @@ struct StoredSettings {
     extract_model: Option<String>,
     suggest_model: Option<String>,
     claude_path: Option<String>,
-    export_dir: String,
-    /// Settings saved before the setup existed belong to someone already using the app, so they load as done.
-    #[serde(default = "set_up")]
-    onboarded: bool,
+    // Portable backups omit device settings. Legacy local rows have a folder but no setup flag.
+    export_dir: Option<String>,
+    onboarded: Option<bool>,
     /// On unless turned off, for settings saved before it existed too.
     #[serde(default = "checks_updates")]
     check_updates: bool,
     /// Settings saved before notifications existed have them all off.
     #[serde(default)]
     notifications: Notifications,
+    /// Settings saved before the browser extension bridge existed have it off (opt-in).
+    #[serde(default)]
+    extension: ExtensionSettings,
 }
 
 /// Routes as stored: a role naming an agent this build doesn't know (or none) runs on Claude Code.
@@ -466,16 +513,16 @@ impl<'de> Deserialize<'de> for Settings {
             suggestions_from: s.suggestions_from,
             routes: s.routes.map_or(Routes::all(s.agent), StoredRoutes::load),
             agents: agents.load(),
-            export_dir: s.export_dir,
-            onboarded: s.onboarded,
+            onboarded: s.onboarded.unwrap_or(s.export_dir.is_some()),
+            export_dir: s
+                .export_dir
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or_else(|| crate::state::default_settings().export_dir),
             check_updates: s.check_updates,
             notifications: s.notifications,
+            extension: s.extension,
         })
     }
-}
-
-fn set_up() -> bool {
-    true
 }
 
 fn checks_updates() -> bool {
@@ -3523,6 +3570,44 @@ pub struct SyncNowResult {
 #[cfg(test)]
 mod tests {
     use super::{Agent, Backdrop, Mode, Role, Routes, Settings};
+
+    #[test]
+    fn portable_restore_loads_device_defaults_and_keeps_custom_settings() {
+        use resume_store::Store;
+        use resume_sync::{ImportMode, export, import};
+
+        let source = Store::open_in_memory().unwrap();
+        source
+            .put_setting(
+                "settings",
+                &serde_json::json!({
+                    "theme": "dark", "exportDir": "/foreign", "onboarded": true
+                }),
+            )
+            .unwrap();
+        let snapshot = export(&source).unwrap();
+        let target = Store::open_in_memory().unwrap();
+        import(&target, &snapshot, ImportMode::Replace).unwrap();
+        let read = || target.setting::<Settings>("settings").unwrap().unwrap();
+        let mut restored = read();
+        assert_eq!(restored.theme, super::Theme::Dark);
+        assert_eq!(
+            restored.export_dir,
+            crate::state::default_settings().export_dir
+        );
+        assert!(!restored.onboarded);
+
+        restored.export_dir = "/custom".into();
+        restored.onboarded = true;
+        target.put_setting("settings", &restored).unwrap();
+        import(&target, &snapshot, ImportMode::Replace).unwrap();
+        assert_eq!(read().export_dir, "/custom");
+        assert!(read().onboarded);
+
+        let sparse: Settings = serde_json::from_str(r#"{"checkUpdates":false}"#).unwrap();
+        assert_eq!(sparse.theme, super::Theme::Light);
+        assert!(!sparse.check_updates && !sparse.onboarded);
+    }
 
     const SAVED_BEFORE: &str = r#"{"theme":"dark","defaultMode":"master-only","extractModel":"haiku",
         "suggestModel":"opus","exportDir":"/tmp","claudePath":"/opt/claude"}"#;

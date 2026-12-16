@@ -1,0 +1,190 @@
+/*
+ * Paper & Ink design tokens for the gliide browser extension.
+ * Values mirror design/tokens.css verbatim (light default + prefers-color-scheme: dark).
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --paper: oklch(0.985 0.004 95);
+  --surface: oklch(1 0 0);
+  --sunken: oklch(0.97 0.004 95);
+  --hover: oklch(0.22 0.008 85 / 0.045);
+  --pressed: oklch(0.22 0.008 85 / 0.08);
+  --selected: oklch(0.45 0.207 263.8 / 0.08);
+
+  /* Ink */
+  --ink: oklch(0.22 0.008 85);
+  --ink-2: oklch(0.44 0.009 85);
+  --ink-3: oklch(0.53 0.009 85);
+  --ink-4: oklch(0.7 0.007 85);
+  --line: oklch(0.22 0.008 85 / 0.08);
+  --line-strong: oklch(0.22 0.008 85 / 0.16);
+  --input-border: oklch(0.6 0.008 85);
+
+  /* Cobalt accent */
+  --accent: oklch(0.45 0.207 263.8);
+  --accent-text: oklch(0.43 0.207 263.8);
+  --accent-soft: oklch(0.95 0.03 263.8);
+  --on-accent: oklch(1 0 0);
+
+  /* Meaning */
+  --gain: oklch(0.52 0.13 150);
+  --gain-text: oklch(0.48 0.13 150);
+  --gain-soft: oklch(0.955 0.04 150);
+  --warn: oklch(0.53 0.12 65);
+  --warn-soft: oklch(0.96 0.04 75);
+  --danger: oklch(0.53 0.19 27);
+  --danger-soft: oklch(0.955 0.03 27);
+
+  /* Elevation */
+  --shadow-border:
+    0px 0px 0px 1px oklch(0 0 0 / 0.06),
+    0px 1px 2px -1px oklch(0 0 0 / 0.06),
+    0px 2px 4px 0px oklch(0 0 0 / 0.04);
+  --shadow-border-hover:
+    0px 0px 0px 1px oklch(0 0 0 / 0.08),
+    0px 1px 2px -1px oklch(0 0 0 / 0.08),
+    0px 2px 4px 0px oklch(0 0 0 / 0.06);
+  --focus-ring: 0 0 0 2px var(--paper), 0 0 0 4px var(--accent);
+
+  /* Type */
+  --font-ui: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Source Serif 4", ui-serif, Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+  --text-xs: 11px;
+  --leading-xs: 16px;
+  --tracking-xs: 0.005em;
+  --text-sm: 12px;
+  --leading-sm: 16px;
+  --tracking-sm: 0em;
+  --text-base: 13px;
+  --leading-base: 20px;
+  --tracking-base: -0.003em;
+  --text-md: 14px;
+  --leading-md: 22px;
+  --tracking-md: -0.006em;
+  --text-lg: 16px;
+  --leading-lg: 24px;
+  --tracking-lg: -0.011em;
+  --text-title: 22px;
+  --leading-title: 28px;
+  --tracking-title: -0.01em;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  /* Space (4px grid) */
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* Radius */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 9999px;
+
+  /* Controls */
+  --control-sm: 24px;
+  --control-md: 28px;
+  --control-lg: 36px;
+
+  /* Motion */
+  --dur-instant: 100ms;
+  --dur-fast: 150ms;
+  --dur-base: 300ms;
+  --ease-out: ease-out;
+  --ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --press-scale: 0.96;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --paper: oklch(0.165 0.003 85);
+    --surface: oklch(0.2 0.003 85);
+    --sunken: oklch(0.185 0.003 85);
+    --hover: oklch(1 0 0 / 0.05);
+    --pressed: oklch(1 0 0 / 0.09);
+    --selected: oklch(0.68 0.15 263.8 / 0.14);
+
+    --ink: oklch(0.95 0.003 85);
+    --ink-2: oklch(0.78 0.005 85);
+    --ink-3: oklch(0.64 0.006 85);
+    --ink-4: oklch(0.48 0.006 85);
+    --line: oklch(1 0 0 / 0.07);
+    --line-strong: oklch(1 0 0 / 0.14);
+    --input-border: oklch(0.45 0.005 85);
+
+    --accent: oklch(0.68 0.15 263.8);
+    --accent-text: oklch(0.74 0.13 263.8);
+    --accent-soft: oklch(0.26 0.06 263.8);
+    --on-accent: oklch(0.165 0.003 85);
+
+    --gain: oklch(0.76 0.15 150);
+    --gain-text: oklch(0.76 0.15 150);
+    --gain-soft: oklch(0.26 0.05 150);
+    --warn: oklch(0.8 0.13 75);
+    --warn-soft: oklch(0.27 0.05 75);
+    --danger: oklch(0.7 0.17 27);
+    --danger-soft: oklch(0.26 0.06 27);
+
+    --shadow-border: 0 0 0 1px oklch(1 0 0 / 0.08);
+    --shadow-border-hover: 0 0 0 1px oklch(1 0 0 / 0.13);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+  letter-spacing: var(--tracking-base);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+button,
+input {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

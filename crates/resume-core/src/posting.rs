@@ -37,6 +37,8 @@ pub enum Method {
     Freehire,
     /// Fantastic.jobs' copy of a posting, for career sites gliide can't read itself.
     Fantastic,
+    /// Captured from the user's browser tab via the gliide helper extension.
+    Browser,
 }
 
 /// A posting snapshot. `hash` identifies the text (and keys the Extract cache), so the same text read twice is the

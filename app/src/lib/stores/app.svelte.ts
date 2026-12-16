@@ -110,6 +110,13 @@ class AppStore {
     this.jobsLoaded = true;
   }
 
+  /** Moves or inserts a job clipped from the browser extension to the top of Recent. */
+  acceptClip(job: JobRow) {
+    this.#deleting.delete(job.id);
+    this.jobs = [job, ...this.jobs.filter((j) => j.id !== job.id)];
+    this.jobsLoaded = true;
+  }
+
   /**
    * Deletes a posting with Undo: it leaves every list at once and is deleted for good (its reviews and letter too;
    * its application stays, without the link) when the toast's Undo runs out. Quitting before then keeps it.

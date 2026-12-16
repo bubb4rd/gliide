@@ -44,6 +44,24 @@ pub async fn add_job(app: &Arc<App>, input: &str) -> Result<JobRow> {
     .await
 }
 
+/// Stores a job posting captured from the user's browser tab via the helper extension.
+/// Returns the stored [`JobRow`] and `true` when the exact posting text was already in the store.
+pub fn add_browser_job(
+    app: &App,
+    capture: resume_ingest::BrowserCapture,
+) -> Result<(JobRow, bool)> {
+    let posting = resume_ingest::from_browser(capture)?;
+    let (row, duplicate) = {
+        let store = lock(&app.store);
+        let duplicate = store.posting_by_hash(&posting.hash)?.is_some();
+        let id = store.put_posting(&posting)?;
+        let row = store.posting(&id)?.ok_or_else(AppError::no_posting)?;
+        (row, duplicate)
+    };
+    let job = job_row(app, &row, app.masters_now()?.as_ref())?;
+    Ok((job, duplicate))
+}
+
 /// The posting with its requirements and every master scored, best first. A feed job is marked opened (and checked).
 pub async fn open_job(app: &Arc<App>, job: &str) -> Result<JobView> {
     let row = posting(app, job)?;
@@ -345,6 +363,19 @@ fn source(row: &PostingRow) -> String {
                 "read from the web".to_owned()
             } else {
                 format!("read from {host}")
+            };
+        }
+        Method::Browser => {
+            let host = p
+                .url
+                .as_deref()
+                .or(p.source.as_deref())
+                .and_then(host)
+                .unwrap_or_default();
+            return if host.is_empty() {
+                "clipped from browser".to_owned()
+            } else {
+                format!("clipped from {host}")
             };
         }
     };

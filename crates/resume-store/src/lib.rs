@@ -974,6 +974,18 @@ impl Store {
         row.map(RawPosting::parse).transpose()
     }
 
+    pub fn posting_by_hash(&self, hash: &str) -> Result<Option<PostingRow>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, json, created_at, updated_at, salary, url FROM postings WHERE hash = ?1",
+                [hash],
+                RawPosting::from_row,
+            )
+            .optional()?;
+        row.map(RawPosting::parse).transpose()
+    }
+
     /// Every posting, most recently read first.
     pub fn postings(&self) -> Result<Vec<PostingRow>, StoreError> {
         let mut stmt = self.conn.prepare(

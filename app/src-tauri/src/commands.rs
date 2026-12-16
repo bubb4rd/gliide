@@ -10,8 +10,8 @@ use crate::dto::{
     Accepted, AgentStatus, AppError, AppStatus, ApplicationRow, BankEdit, BenchEstimate, BenchPlan,
     BenchRunStatus, BenchmarkView, CoverPart, CoverView, CustomEdit, Debrief, DebriefView,
     Decision, DigAnswer, DigCapture, DigQuestions, EditTargets, EntryEdit, EntryView, Exported,
-    FeedSettingsDto, FeedSettingsView, FeedView, FolderPdf, FolderView, HomeActionPatch,
-    HomeMention, HomeThreadRow, HomeThreadView, ImportChoices, ImportView,
+    ExtensionBridgeStatus, FeedSettingsDto, FeedSettingsView, FeedView, FolderPdf, FolderView,
+    HomeActionPatch, HomeMention, HomeThreadRow, HomeThreadView, ImportChoices, ImportView,
     Instructed, JobRow, JobView, KeyDecision, Library, LiveRun, LiveSession, LiveTakenBack,
     LogoRow, LogoSource, MasterEdit, MasterExported, MasterPreview, Nudge, Place,
     PracticeTurn, PrepView, Progress, ReviewView, Rewritten, Round, RoundDraft, RoundsView,
@@ -22,8 +22,9 @@ use crate::dto::{
 };
 use crate::state::{App, blocking};
 use crate::{
-    benchmark, cover, debrief, dig, entry, export, feed, folder as files, home_chat, import, jobs,
-    library as lib, live, logo, place, prep, review, rounds, settings, stories, sync, update, usage,
+    benchmark, clip, cover, debrief, dig, entry, export, feed, folder as files, home_chat, import,
+    jobs, library as lib, live, logo, place, prep, review, rounds, settings, stories, sync, update,
+    usage,
 };
 
 type Res<T> = Result<T, AppError>;
@@ -43,8 +44,29 @@ pub async fn get_settings(app: St<'_>) -> Res<Settings> {
 }
 
 #[tauri::command]
-pub async fn set_settings(app: St<'_>, settings: Settings) -> Res<Settings> {
-    blocking(&app, move |app| settings::set_settings(app, settings)).await
+pub async fn set_settings(
+    handle: AppHandle,
+    bridge: State<'_, Arc<clip::ClipBridge>>,
+    app: St<'_>,
+    settings: Settings,
+) -> Res<Settings> {
+    let saved = blocking(&app, move |app| settings::set_settings(app, settings)).await?;
+    bridge
+        .reconcile(Arc::clone(&app), clip::focus_handle(handle))
+        .await;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn extension_bridge_status(
+    bridge: State<'_, Arc<clip::ClipBridge>>,
+) -> Res<ExtensionBridgeStatus> {
+    Ok(bridge.status().await)
+}
+
+#[tauri::command]
+pub async fn regenerate_extension_token(app: St<'_>) -> Res<Settings> {
+    blocking(&app, settings::regenerate_extension_token).await
 }
 
 /// Each asked `--model` alias or name → the model id that last served it.

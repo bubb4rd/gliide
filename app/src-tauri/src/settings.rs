@@ -50,12 +50,28 @@ pub fn set_settings(app: &App, mut s: Settings) -> Result<Settings> {
     if !Path::new(&s.export_dir).is_absolute() {
         return Err(AppError::other("Choose a full folder path for exports"));
     }
+    s.extension.token = s.extension.token.trim().to_owned();
+    if s.extension.require_token && s.extension.token.is_empty() {
+        s.extension.token = new_extension_token();
+    }
     let moved = app.settings().export_dir != s.export_dir;
     app.put_settings(&s)?;
     if moved {
         let _ = export::import_applications_csv(app);
     }
     Ok(s)
+}
+
+/// Replaces the local browser-extension pairing token with a fresh random value and saves settings.
+pub fn regenerate_extension_token(app: &App) -> Result<Settings> {
+    let mut s = app.settings();
+    s.extension.token = new_extension_token();
+    app.put_settings(&s)?;
+    Ok(s)
+}
+
+fn new_extension_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
 /// Every agent's status, checked at once, in [`AgentKind::ALL`]'s order.
