@@ -89,7 +89,11 @@
   const lib = $derived(app.library);
   const masters = $derived(lib?.masters ?? []);
   const templates = $derived(
-    (lib?.templates ?? []).map((t) => ({ value: t.id, label: t.name, meta: t.atsSafe ? "ATS-safe" : undefined })),
+    (lib?.templates ?? []).map((t) => ({
+      value: t.id,
+      label: t.name,
+      meta: t.custom ? (t.atsSafe ? "Custom · ATS-safe" : "Custom") : t.atsSafe ? "ATS-safe" : undefined,
+    })),
   );
   const pdfs = $derived(files?.files ?? []);
   const others = $derived(pdfs.some((f) => f.kind === "other"));

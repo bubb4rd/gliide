@@ -147,7 +147,7 @@ fn write_resume(s: &mut String, resume: &Resume, bank: Option<&Bank>) {
 
 /// The bank entries `ids` names, under their bank sections' headings, in bank order. Ids the bank doesn't hold are
 /// skipped.
-fn write_candidates(s: &mut String, bank: &Bank, ids: &[String]) {
+pub(crate) fn write_candidates(s: &mut String, bank: &Bank, ids: &[String]) {
     let mut first = true;
     for section in &bank.sections {
         let entries: Vec<&BankEntry> = ids

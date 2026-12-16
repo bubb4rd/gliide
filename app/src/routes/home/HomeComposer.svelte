@@ -53,9 +53,11 @@
   }
 
   const SLASH_ITEMS: SlashItem[] = [
-    { cmd: "/cert", label: "Add a certification", template: "Add my certification " },
-    { cmd: "/skill", label: "Add or remove skills", template: "Add these skills to my experience bank: " },
-    { cmd: "/resume", label: "Update a master resume", template: "Update my master resume to " },
+    { cmd: "/cert", label: "Add a certification to resumes", template: "Add my certification to my bank and master resumes: " },
+    { cmd: "/skill", label: "Add or remove skills", template: "Add these skills to my experience bank and resume: " },
+    { cmd: "/resume", label: "Update or clone a master resume", template: "Update my master resume to " },
+    { cmd: "/template", label: "Create a custom resume template", template: "Create a custom Typst resume template based on classic-serif with " },
+    { cmd: "/gaps", label: "Review top gaps across saved jobs", template: "What skills or certifications are missing most across my saved jobs, and how should I update my master resumes?" },
     { cmd: "/round", label: "Log an interview round", template: "Schedule an interview round for " },
     { cmd: "/story", label: "Capture a STAR story", template: "Save a STAR interview story about " },
   ];

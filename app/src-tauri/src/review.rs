@@ -949,9 +949,14 @@ pub async fn instruct(
             }
         };
         let last = r.last.as_ref().ok_or_else(AppError::replaced)?;
-        let mut placed = place(&r.base, &last.t.resume, &scope, reply.edits, |e| {
-            custom(r, e, &vouched)
-        });
+        let mut placed = place(
+            &r.base,
+            &last.t.resume,
+            Some(&r.bank),
+            &scope,
+            reply.edits,
+            |e| custom(r, e, &vouched),
+        );
         if let Some(step) = placed.step {
             push(app, r, step)?;
         }
@@ -1005,6 +1010,7 @@ struct Placed {
 fn place(
     base: &Resume,
     now: &Resume,
+    bank: Option<&Bank>,
     scope: &[String],
     edits: Vec<instruct::Edit>,
     mut make: impl FnMut(CustomEdit) -> Result<Change>,
@@ -1030,7 +1036,7 @@ fn place(
             )
         };
         let placed: std::result::Result<(CustomEdit, Option<String>, String), String> = (|| {
-            if text.is_empty() {
+            if text.is_empty() && !matches!(e.kind, EditKind::Cut | EditKind::Include) {
                 return Err(unplaced());
             }
             match e.kind {
@@ -1061,6 +1067,24 @@ fn place(
                         Some(was),
                         id.clone(),
                     ))
+                }
+                EditKind::Cut => {
+                    if id.contains('#') {
+                        return Err(format!("{id} is a note line; only bullets can be cut"));
+                    }
+                    let (before, _) = line_of(base, &id).ok_or_else(unplaced)?;
+                    let entry = base
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.entries)
+                        .find(|en| en.bullets.iter().any(|b| b.id == id))
+                        .map(|en| en.id.as_str())
+                        .unwrap_or_default();
+                    if !(scoped(&id) || (!entry.is_empty() && scoped(entry))) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    let was = bullet_text(now, &id).unwrap_or(before);
+                    Ok((CustomEdit::Cut { bullet: id.clone() }, Some(was), id.clone()))
                 }
                 EditKind::Summary => {
                     let (_, section) = summary_of(base);
@@ -1123,6 +1147,62 @@ fn place(
                         },
                         None,
                         format!("{id}+{}", text.to_lowercase()),
+                    ))
+                }
+                EditKind::RemoveSkill => {
+                    group_section(base, &id).ok_or_else(unplaced)?;
+                    if !scoped(&id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    let exact = now
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.groups)
+                        .filter(|g| g.id == id)
+                        .flat_map(|g| &g.items)
+                        .find(|i| i.trim().eq_ignore_ascii_case(&text))
+                        .cloned();
+                    let Some(exact) = exact else {
+                        return Err(format!("{id} doesn't list {text}"));
+                    };
+                    Ok((
+                        CustomEdit::RemoveSkill {
+                            group: id.clone(),
+                            item: exact.clone(),
+                        },
+                        Some(exact.clone()),
+                        format!("{id}-{}", exact.to_lowercase()),
+                    ))
+                }
+                EditKind::Include => {
+                    if !anywhere && !scoped(&id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    if entry_section(now, &id).is_some() {
+                        return Err(format!("{id} is already on the resume"));
+                    }
+                    let Some(bank) = bank else {
+                        return Err(unplaced());
+                    };
+                    let Some(be) = entry_of(bank, &id) else {
+                        return Err(unplaced());
+                    };
+                    let bullets: Vec<String> = if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        text.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && be.bullets.iter().any(|b| b.id == *s))
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                    Ok((
+                        CustomEdit::Include {
+                            entry: id.clone(),
+                            bullets,
+                        },
+                        None,
+                        format!("include:{id}"),
                     ))
                 }
             }
@@ -1367,6 +1447,19 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
                 section,
             )
         }
+        CustomEdit::RemoveSkill { group, item } => {
+            let section = group_section(&r.base, &group)
+                .ok_or_else(|| AppError::missing("This skills line isn't on the master"))?;
+            let item = need(&item)?;
+            (
+                Op::SkillRemove {
+                    group,
+                    item: item.clone(),
+                },
+                item,
+                section,
+            )
+        }
         CustomEdit::Line { line, text } => {
             let (before, section) = line_of(&r.base, &line)
                 .ok_or_else(|| AppError::missing("This line isn't on the master"))?;
@@ -1378,6 +1471,20 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
                 before,
                 section,
             )
+        }
+        CustomEdit::Cut { bullet } => {
+            let (before, section) = line_of(&r.base, &bullet)
+                .ok_or_else(|| AppError::missing("This bullet isn't on the master"))?;
+            (Op::Cut { bullet }, before, section)
+        }
+        CustomEdit::Include { entry, bullets } => {
+            let sec = r
+                .bank
+                .sections
+                .iter()
+                .find(|s| s.entries.iter().any(|e| e.id == entry))
+                .ok_or_else(|| AppError::missing("This entry isn't in your experience bank"))?;
+            (Op::Include { entry, bullets }, String::new(), sec.id.clone())
         }
         CustomEdit::Summary { text } => {
             let (before, section) = summary_of(&r.base);
@@ -1741,7 +1848,7 @@ mod tests {
             edit(EditKind::Bullet, "acme", "Wrote SQL"),
             edit(EditKind::Skill, "languages", "Go"),
         ];
-        let p = place(&base, &now, &[], edits, maker());
+        let p = place(&base, &now, None, &[], edits, maker());
         assert_eq!(p.skipped, vec![]);
         let edits: Vec<_> = p.proposals.iter().map(|p| p.edit.clone()).collect();
         assert_eq!(
@@ -1805,7 +1912,7 @@ mod tests {
             edit(EditKind::Line, "acme.1", "First"),
             edit(EditKind::Line, "acme.1", "Second"),
         ];
-        let p = place(&base, &base, &scope, edits, maker());
+        let p = place(&base, &base, None, &scope, edits, maker());
         let why: Vec<_> = p.skipped.iter().map(|s| s.why.as_str()).collect();
         assert_eq!(
             why,
@@ -1830,6 +1937,7 @@ mod tests {
         let p = place(
             &base,
             &base,
+            None,
             &["acme.1".to_owned()],
             vec![edit(EditKind::Line, "acme.2", "New words")],
             maker(),
@@ -1840,12 +1948,64 @@ mod tests {
         let p = place(
             &base,
             &base,
+            None,
             &[],
             vec![edit(EditKind::Skill, "languages", "Go")],
             |_| Err(AppError::missing("This skills line isn't on the master")),
         );
         assert_eq!(p.skipped[0].why, "This skills line isn't on the master");
         assert!(p.step.is_none());
+    }
+
+    #[test]
+    fn place_supports_cut_remove_skill_and_bank_include() {
+        let v1: Resume =
+            serde_json::from_str(include_str!("../../../fixtures/banks/jane-doe.v1.json")).unwrap();
+        let mut migrated = resume_core::migrate_v1(&v1);
+        let cert_sec = resume_core::bank_ops::add_section(
+            &mut migrated.bank,
+            resume_core::bank::SectionKind::Certifications,
+            "CERTIFICATIONS",
+        )
+        .unwrap();
+        let cert_id = resume_core::bank_ops::add_entry_full(
+            &mut migrated.bank,
+            &cert_sec,
+            resume_core::bank_ops::EntryDraft {
+                name: "CompTIA Security+".into(),
+                subtitle: "CompTIA".into(),
+                dates: "Dec 2026".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = resolve(&migrated.bank, &migrated.master).unwrap();
+        let edits = vec![
+            edit(EditKind::Cut, "acme.2", ""),
+            edit(EditKind::RemoveSkill, "languages", "rust"),
+            edit(EditKind::Include, &cert_id, ""),
+        ];
+        let p = place(&base, &base, Some(&migrated.bank), &[], edits, maker());
+        assert_eq!(p.skipped, vec![]);
+        let placed_edits: Vec<_> = p.proposals.iter().map(|p| p.edit.clone()).collect();
+        assert_eq!(
+            placed_edits,
+            [
+                CustomEdit::Cut {
+                    bullet: "acme.2".into()
+                },
+                CustomEdit::RemoveSkill {
+                    group: "languages".into(),
+                    item: "Rust".into()
+                },
+                CustomEdit::Include {
+                    entry: cert_id,
+                    bullets: vec![]
+                },
+            ]
+        );
+        assert!(p.proposals[0].was.is_some());
+        assert_eq!(p.proposals[1].was.as_deref(), Some("Rust"));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod speech;
 pub mod state;
 pub mod stories;
 pub mod sync;
+pub mod templates;
 pub mod update;
 pub mod usage;
 pub mod whats_new;

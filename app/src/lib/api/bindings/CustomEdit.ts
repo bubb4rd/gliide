@@ -3,4 +3,4 @@
 /**
  * An edit of your own (`a` in the review).
  */
-export type CustomEdit = { "kind": "bullet", entry: string, text: string, } | { "kind": "skill", group: string, item: string, } | { "kind": "line", line: string, text: string, } | { "kind": "summary", text: string, };
+export type CustomEdit = { "kind": "bullet", entry: string, text: string, } | { "kind": "skill", group: string, item: string, } | { "kind": "remove-skill", group: string, item: string, } | { "kind": "line", line: string, text: string, } | { "kind": "cut", bullet: string, } | { "kind": "include", entry: string, bullets: Array<string>, } | { "kind": "summary", text: string, };

@@ -144,7 +144,15 @@
   const newest = $derived(s.turns.findLastIndex((t) => t.status === "done"));
   const pendingOf = (t: Turn) => t.proposals.filter((p) => proposalState(review, p) === "pending").map((p) => p.key);
   const groupOf = (key: string) => review.groups.find((g) => g.changes.some((c) => c.key === key))?.label;
-  const KINDS = { bullet: "New bullet", skill: "Skill", line: "Line", summary: "Summary" } as const;
+  const KINDS = {
+    bullet: "New bullet",
+    skill: "Skill",
+    "remove-skill": "Remove skill",
+    line: "Line",
+    cut: "Cut bullet",
+    include: "From bank",
+    summary: "Summary",
+  } as const;
   const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   /** Who answered: the model the plan was made with, a turn's own (older turns didn't keep it: the review's). */
   const turnModel = (t: Turn) => t.model || review.model;

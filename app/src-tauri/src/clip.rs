@@ -823,7 +823,10 @@ mod tests {
         assert_eq!(v["method"], "browser");
         let job_id = v["jobId"].as_str().unwrap().to_owned();
         assert_eq!(focused.load(Ordering::SeqCst), 1);
-        assert_eq!(clipped.lock().unwrap().as_slice(), &[job_id.clone()]);
+        assert_eq!(
+            clipped.lock().unwrap().as_slice(),
+            std::slice::from_ref(&job_id)
+        );
 
         // Clipping the exact same posting again reports duplicate: true with the same jobId.
         let (status, _, body) = send_raw(port, &req).await;

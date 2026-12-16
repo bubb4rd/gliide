@@ -34,7 +34,7 @@ pub fn bank_candidates(bank: &Bank, master: &Master, req: &Requirements, n: usiz
         .collect()
 }
 
-/// Weighted requirement-term overlap of entry `e`'s text with `req`.
+/// Weighted requirement-term overlap of entry `e`'s text with `req` (skills, title terms, and certifications).
 fn overlap(e: &BankEntry, req: &Requirements) -> f64 {
     let page = Page::of_text(&entry_text(e));
     let skills: f64 = req
@@ -54,7 +54,18 @@ fn overlap(e: &BankEntry, req: &Requirements) -> f64 {
         .iter()
         .filter(|t| matcher::find_literal(&page, t, &[]).is_some())
         .count() as f64;
-    skills + titles
+    // Matching a requested certification weighs like a priority-1 required skill (`3.0 * 1.5 = 4.5`) so bank
+    // certifications aren't dropped when Extract records them under `certifications` instead of `skills`.
+    let certs: f64 = req
+        .certifications
+        .iter()
+        .map(|c| match matcher::find_requirement(&page, c, &[]).0 {
+            Status::Exact | Status::Alias => 4.5,
+            Status::Near => 2.25,
+            Status::Missing => 0.0,
+        })
+        .sum();
+    skills + titles + certs
 }
 
 /// What an entry says: its name, subtitle, notes, bullets with their variants, the skills you tagged them with, and its

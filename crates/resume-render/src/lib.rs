@@ -96,6 +96,69 @@ pub enum LineKind {
     Group,
 }
 
+/// What a template validation check confirms: render, highlight, measure mode, and ATS PDF read-back all succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateCheck {
+    pub pages: u32,
+    pub pdf_chars: usize,
+}
+
+/// Validates a Typst [`Template`] against `sample_resume_json`: compiles normal & highlighted modes, runs `pdf_text`
+/// read-back, and verifies `mode=measure` for bullet, note, and skills group candidates so a custom template can
+/// never break rendering or the fit-check loop.
+pub fn validate_template(
+    template: &Template,
+    sample_resume_json: &str,
+) -> Result<TemplateCheck, RenderError> {
+    let mut renderer = Renderer::new(template, FontOptions::default());
+    let rendered = renderer.render(sample_resume_json, false)?;
+    if rendered.metrics.pages == 0 {
+        return Err(RenderError::Metrics(
+            "template reported 0 pages".to_owned(),
+        ));
+    }
+    let _ = renderer.render(sample_resume_json, true)?;
+    let pdf_text = renderer.pdf_text(&rendered)?;
+    if pdf_text.trim().is_empty() {
+        return Err(RenderError::Metrics(
+            "exported PDF produced no readable text".to_owned(),
+        ));
+    }
+    let sample_candidates = [
+        Candidate {
+            id: "check-bullet".into(),
+            kind: LineKind::Bullet,
+            depth: 0,
+            text: "Built a distributed telemetry pipeline handling 2,000 events per second.".into(),
+            label: String::new(),
+        },
+        Candidate {
+            id: "check-note".into(),
+            kind: LineKind::Note,
+            depth: 0,
+            text: "Algorithms, Operating Systems, Computer Networks".into(),
+            label: "Coursework".into(),
+        },
+        Candidate {
+            id: "check-group".into(),
+            kind: LineKind::Group,
+            depth: 0,
+            text: "Rust, TypeScript, Python, CompTIA Security+".into(),
+            label: "Skills".into(),
+        },
+    ];
+    let measured = renderer.measure(&sample_candidates)?;
+    if measured.iter().any(|(_, lines)| *lines == 0) {
+        return Err(RenderError::Metrics(
+            "measure mode reported 0 lines for a candidate".to_owned(),
+        ));
+    }
+    Ok(TemplateCheck {
+        pages: rendered.metrics.pages,
+        pdf_chars: pdf_text.len(),
+    })
+}
+
 /// Read-backs a [`Renderer`] remembers before it starts over: a review's toggles revisit the same resumes.
 const READ_BACKS: usize = 256;
 

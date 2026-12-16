@@ -47,6 +47,17 @@
     ["computer science", "CS"],
     ["Software Engineer", "SWE"],
     ["Visual Studio Code", "VS Code", "VSCode"],
-    ["GitHub Actions", "GH Actions"]
+    ["GitHub Actions", "GH Actions"],
+    ["CompTIA Security+", "Security+", "Security Plus", "Sec+"],
+    ["CompTIA Network+", "Network+", "Network Plus", "Net+"],
+    ["CompTIA A+", "A+"],
+    ["CompTIA CySA+", "CySA+", "CompTIA Cybersecurity Analyst"],
+    ["CompTIA Linux+", "Linux+"],
+    ["AWS Certified Solutions Architect", "AWS Solutions Architect", "AWS SAA", "AWS Certified Solutions Architect – Associate", "AWS Certified Solutions Architect - Associate"],
+    ["AWS Certified Cloud Practitioner", "AWS Cloud Practitioner", "AWS CCP"],
+    ["Certified Kubernetes Administrator", "CKA"],
+    ["Certified Information Systems Security Professional", "CISSP"],
+    ["Cisco Certified Network Associate", "CCNA"],
+    ["Project Management Professional", "PMP"]
   ]
 }

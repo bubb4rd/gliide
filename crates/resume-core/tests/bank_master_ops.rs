@@ -1,15 +1,18 @@
 use resume_core::bank::{Bank, Contact, Note, SectionKind};
 use resume_core::bank_ops::{
     BankOpError, BulletDraft, EntryDraft, EntryPatch, SkillTarget, add_entry_full, add_section,
-    add_skill_group, add_skills, edit_entry_partial, remove_contact, remove_skills, set_summary,
+    add_skill_group, add_skills, edit_entry_partial, remove_contact, remove_entry, remove_section,
+    remove_skill_group, remove_skills, rename_section, rename_skill_group, set_summary,
     upsert_contact,
 };
+use resume_core::candidates::bank_candidates;
 use resume_core::master::MasterBullet;
 use resume_core::master_ops::{
     MasterOpError, create_master, exclude_bullet, exclude_entry, exclude_section, include_bullet,
-    include_entry, include_section, reorder_entries, reorder_sections, set_entry_bullets,
-    set_master_skills,
+    include_entry, include_section, rename_master, reorder_entries, reorder_groups,
+    reorder_sections, set_entry_bullets, set_master_skills, set_section_title,
 };
+use resume_core::requirements::{Requirements, Seniority};
 use resume_core::variants::add_variant;
 use resume_core::{Master, Resume, migrate_v1, resolve};
 
@@ -330,4 +333,148 @@ fn summary_contact_and_master_creation_and_reordering() {
         create_master(&[], "IT", "classic-serif", 3, None),
         Err(MasterOpError::InvalidPageLimit)
     ));
+}
+
+#[test]
+fn rename_sections_skill_groups_per_master_overrides_and_cascading_deletes() {
+    let (mut bank, mut master) = fixture();
+    let skills_sec_id = bank
+        .sections
+        .iter()
+        .find(|s| s.kind == SectionKind::Skills)
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Rename bank section heading -> reflected on every master without an override.
+    rename_section(&mut bank, &skills_sec_id, "SKILLS & CERTIFICATIONS").unwrap();
+    let resolved = resolve(&bank, &master).unwrap();
+    let sec = resolved
+        .sections
+        .iter()
+        .find(|s| s.id == skills_sec_id)
+        .unwrap();
+    assert_eq!(sec.title, "SKILLS & CERTIFICATIONS");
+
+    // 2. Per-master section heading override supersedes the bank title, and clearing restores it.
+    set_section_title(&mut master, &skills_sec_id, Some("TECHNICAL SKILLS")).unwrap();
+    assert_eq!(
+        resolve(&bank, &master)
+            .unwrap()
+            .sections
+            .iter()
+            .find(|s| s.id == skills_sec_id)
+            .unwrap()
+            .title,
+        "TECHNICAL SKILLS"
+    );
+    set_section_title(&mut master, &skills_sec_id, Some("")).unwrap();
+    assert_eq!(
+        resolve(&bank, &master)
+            .unwrap()
+            .sections
+            .iter()
+            .find(|s| s.id == skills_sec_id)
+            .unwrap()
+            .title,
+        "SKILLS & CERTIFICATIONS"
+    );
+
+    // 3. Add a Certifications skills group, rename it, show on master, and reorder groups.
+    let (cert_gid, _) = add_skills(
+        &mut bank,
+        SkillTarget::ByLabel {
+            section: Some(&skills_sec_id),
+            label: "Certs",
+        },
+        &["CompTIA Security+".into()],
+    )
+    .unwrap();
+    rename_skill_group(&mut bank, &cert_gid, "Certifications").unwrap();
+    set_master_skills(
+        &bank,
+        &mut master,
+        &cert_gid,
+        &["CompTIA Security+".into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    reorder_groups(&mut master, &skills_sec_id, std::slice::from_ref(&cert_gid)).unwrap();
+    let resolved = resolve(&bank, &master).unwrap();
+    let skills_sec = resolved
+        .sections
+        .iter()
+        .find(|s| s.id == skills_sec_id)
+        .unwrap();
+    assert_eq!(skills_sec.groups[0].id, cert_gid);
+    assert_eq!(skills_sec.groups[0].label, "Certifications");
+    assert_eq!(skills_sec.groups[0].items, vec!["CompTIA Security+"]);
+
+    // 4. Rename master track title.
+    rename_master(&mut master, "IT & Security").unwrap();
+    assert_eq!(master.title, "IT & Security");
+
+    // 5. Remove skill group cascades cleanly to masters.
+    let mut masters = vec![master];
+    remove_skill_group(&mut bank, &mut masters, &cert_gid).unwrap();
+    assert!(resolve(&bank, &masters[0]).is_ok());
+
+    // 6. Add & remove an entry and a section cascading cleanly to masters.
+    let cert_sec = add_section(&mut bank, SectionKind::Certifications, "CERTIFICATIONS").unwrap();
+    let cert_eid = add_entry_full(
+        &mut bank,
+        &cert_sec,
+        EntryDraft {
+            name: "CompTIA Security+".into(),
+            subtitle: "CompTIA".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    include_entry(&bank, &mut masters[0], &cert_eid, None, None, None).unwrap();
+    assert!(resolve(&bank, &masters[0]).is_ok());
+
+    remove_entry(&mut bank, &mut masters, &cert_eid).unwrap();
+    assert!(resolve(&bank, &masters[0]).is_ok());
+    assert!(!masters[0].sections.iter().any(|s| s.id == cert_sec));
+
+    remove_section(&mut bank, &mut masters, &cert_sec).unwrap();
+    assert!(!bank.sections.iter().any(|s| s.id == cert_sec));
+    assert!(resolve(&bank, &masters[0]).is_ok());
+}
+
+#[test]
+fn bank_candidates_surfaces_certifications_matching_requirements() {
+    let (mut bank, master) = fixture();
+    let cert_sec = add_section(&mut bank, SectionKind::Certifications, "CERTIFICATIONS").unwrap();
+    let cert_eid = add_entry_full(
+        &mut bank,
+        &cert_sec,
+        EntryDraft {
+            name: "CompTIA Security+".into(),
+            subtitle: "CompTIA".into(),
+            dates: "Dec 2026".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Job posting asks for "Security+" in `certifications` only (not in `skills`).
+    let req = Requirements {
+        role: "NOC Monitor".into(),
+        company: "eNGINE LLC".into(),
+        short_role: "noc_monitor".into(),
+        location: "Remote".into(),
+        seniority: Seniority::Entry,
+        skills: vec![],
+        title_terms: vec!["NOC".into()],
+        years_min: None,
+        degree: None,
+        certifications: vec!["Security+".into()],
+        knockouts: vec![],
+    };
+
+    let cands = bank_candidates(&bank, &master, &req, 5);
+    assert_eq!(cands, vec![cert_eid]);
 }

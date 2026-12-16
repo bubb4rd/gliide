@@ -7,13 +7,14 @@
 //! edits may touch and the instruction. The caller places each edit, runs the grounding validator on it and lands it
 //! pending: the prompt asks for honesty, the validator checks it.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use resume_core::matcher::{Page, find_literal};
 use resume_core::{Bank, Requirements, Resume};
 use serde::Deserialize;
 
-use crate::suggest::tagged_with_bank;
+use crate::suggest::{tagged_with_bank, write_candidates};
 use crate::{Call, Llm, LlmError, Schema, Structured};
 
 /// The Instruct instructions (`prompts/instruct.md`).
@@ -65,7 +66,34 @@ pub fn input(i: &InstructInput<'_>) -> String {
     let mut s = String::with_capacity(8192);
     s.push_str("<resume>\n");
     s.push_str(&tagged_with_bank(i.resume, i.bank));
-    s.push_str("</resume>\n<terms>\n");
+    s.push_str("</resume>\n");
+    // Unshown bank entries (certifications, extra projects, etc.) so Instruct can include them when asked.
+    let shown: HashSet<&str> = i
+        .resume
+        .sections
+        .iter()
+        .flat_map(|sec| &sec.entries)
+        .map(|e| e.id.as_str())
+        .collect();
+    let unshown: Vec<String> = i
+        .bank
+        .sections
+        .iter()
+        .flat_map(|sec| &sec.entries)
+        .filter(|e| !e.name.trim().is_empty() && !shown.contains(e.id.as_str()))
+        .take(12)
+        .map(|e| e.id.clone())
+        .collect();
+    if !unshown.is_empty() {
+        let mut bank_text = String::new();
+        write_candidates(&mut bank_text, i.bank, &unshown);
+        if !bank_text.trim().is_empty() {
+            s.push_str("<bank>\n");
+            s.push_str(&bank_text);
+            s.push_str("</bank>\n");
+        }
+    }
+    s.push_str("<terms>\n");
     for (t, on) in i.terms {
         let mark = if *on {
             "on the page"
@@ -117,12 +145,15 @@ pub struct Edit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum EditKind {
     Line,
     Summary,
     Bullet,
     Skill,
+    Cut,
+    RemoveSkill,
+    Include,
 }
 
 /// A part of the instruction left undone, and why.

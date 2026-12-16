@@ -39,9 +39,14 @@ export function editTarget(edit: CustomEdit): string {
     case "bullet":
       return edit.entry;
     case "skill":
+    case "remove-skill":
       return edit.group;
     case "line":
       return edit.line;
+    case "cut":
+      return edit.bullet;
+    case "include":
+      return edit.entry;
     case "summary":
       return "summary";
   }
