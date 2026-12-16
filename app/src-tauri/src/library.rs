@@ -6,11 +6,10 @@ use resume_core::bank_ops::{self, SkillTarget};
 use resume_core::master::MasterBullet;
 use resume_core::master_ops;
 use resume_core::{Master, resolve};
-use resume_render::Template;
 
 use crate::dto::{
     BankEdit, BankSummary, EntryRow, Library, MasterBulletPick, MasterEdit, MasterPreview,
-    MasterRow, SectionRow, TemplateRow,
+    MasterRow, SectionRow,
 };
 use crate::error::{AppError, Result};
 use crate::state::{App, DEFAULT_TEMPLATE, lock};
@@ -18,7 +17,7 @@ use crate::view::sentence_case;
 
 /// The bank's summary and sections, every master with its page count, and the templates.
 pub fn library(app: &App) -> Result<Library> {
-    let templates = templates();
+    let templates = crate::templates::all_rows(app)?;
     let Some(now) = app.masters_now()? else {
         return Ok(Library {
             bank: None,
@@ -133,7 +132,7 @@ pub fn set_master_options(
     template: &str,
     page_limit: u32,
 ) -> Result<Library> {
-    if !templates().iter().any(|t| t.id == template) {
+    if !crate::templates::exists(app, template)? {
         return Err(AppError::other(format!("There's no template “{template}”")));
     }
     if !(1..=2).contains(&page_limit) {
@@ -169,6 +168,18 @@ pub fn edit_bank(app: &App, edit: BankEdit) -> Result<Library> {
                 bank_ops::add_section(&mut bank, section_kind.into(), &title)
                     .map_err(|e| AppError::other(e.to_string()))?;
             }
+            BankEdit::RenameSection { section, title } => {
+                bank_ops::rename_section(&mut bank, &section, &title)
+                    .map_err(|e| AppError::other(e.to_string()))?;
+            }
+            BankEdit::RemoveSection { section } => {
+                bank_ops::remove_section(&mut bank, &mut masters, &section)
+                    .map_err(|e| AppError::other(e.to_string()))?;
+            }
+            BankEdit::RemoveEntry { entry } => {
+                bank_ops::remove_entry(&mut bank, &mut masters, &entry)
+                    .map_err(|e| AppError::other(e.to_string()))?;
+            }
             BankEdit::AddSkills {
                 group,
                 section,
@@ -183,6 +194,14 @@ pub fn edit_bank(app: &App, edit: BankEdit) -> Result<Library> {
                     },
                 };
                 bank_ops::add_skills(&mut bank, target, &items)
+                    .map_err(|e| AppError::other(e.to_string()))?;
+            }
+            BankEdit::RenameSkillGroup { group, label } => {
+                bank_ops::rename_skill_group(&mut bank, &group, &label)
+                    .map_err(|e| AppError::other(e.to_string()))?;
+            }
+            BankEdit::RemoveSkillGroup { group } => {
+                bank_ops::remove_skill_group(&mut bank, &mut masters, &group)
                     .map_err(|e| AppError::other(e.to_string()))?;
             }
             BankEdit::RemoveSkills { group, items } => {
@@ -230,7 +249,7 @@ pub fn create_master(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_TEMPLATE);
-    if !templates().iter().any(|t| t.id == template) {
+    if !crate::templates::exists(app, template)? {
         return Err(AppError::other(format!("There's no template “{template}”")));
     }
     {
@@ -305,6 +324,7 @@ fn apply_master_edit(bank: &resume_core::Bank, master: &mut Master, edit: Master
             .collect()
     };
     match edit {
+        MasterEdit::Rename { title } => master_ops::rename_master(master, &title),
         MasterEdit::IncludeSection {
             section,
             after_section,
@@ -312,6 +332,9 @@ fn apply_master_edit(bank: &resume_core::Bank, master: &mut Master, edit: Master
         MasterEdit::ExcludeSection { section } => {
             master_ops::exclude_section(master, &section);
             Ok(())
+        }
+        MasterEdit::SetSectionTitle { section, title } => {
+            master_ops::set_section_title(master, &section, title.as_deref())
         }
         MasterEdit::IncludeEntry {
             entry,
@@ -363,29 +386,11 @@ fn apply_master_edit(bank: &resume_core::Bank, master: &mut Master, edit: Master
         MasterEdit::ReorderEntries { section, order } => {
             master_ops::reorder_entries(master, &section, &order)
         }
+        MasterEdit::ReorderGroups { section, order } => {
+            master_ops::reorder_groups(master, &section, &order)
+        }
     }
     .map_err(|e| AppError::other(e.to_string()))
-}
-
-/// The built-in templates, named for people: `classic-serif` → `Classic serif`.
-fn templates() -> Vec<TemplateRow> {
-    Template::BUILT_IN
-        .into_iter()
-        .filter_map(Template::built_in)
-        .map(|t| {
-            let words = t.manifest.name.replace('-', " ");
-            let mut cs = words.chars();
-            let name = cs
-                .next()
-                .map(|c| c.to_uppercase().chain(cs).collect())
-                .unwrap_or_default();
-            TemplateRow {
-                id: t.manifest.name,
-                name,
-                ats_safe: t.manifest.ats_safe,
-            }
-        })
-        .collect()
 }
 
 /// `experience`, `skills`…, as the bank's JSON names the kind.

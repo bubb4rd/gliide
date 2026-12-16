@@ -418,7 +418,7 @@ pub async fn push(app: &Arc<App>, message: Option<String>) -> Result<SyncActionR
     })
     .await??;
 
-    Ok(push_action_result(app, outcome)?)
+    push_action_result(app, outcome)
 }
 
 /// Connects to an existing empty private repository (`private == true`) and pushes the initial backup in one commit.
@@ -451,7 +451,7 @@ pub async fn connect_and_push(
     })
     .await??;
 
-    Ok(push_action_result(app, outcome)?)
+    push_action_result(app, outcome)
 }
 
 fn push_action_result(app: &App, outcome: PushOutcome) -> Result<SyncActionResult> {

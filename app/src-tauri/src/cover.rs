@@ -113,12 +113,20 @@ pub fn render<T>(
     };
     let json = serde_json::to_string(&data)?;
     let template = &r.master.template;
+    let letter_key = format!("{template}/letter");
+    let needs_load = !lock(&app.renderers).contains_key(&letter_key);
+    let loaded = if needs_load {
+        Some(crate::templates::resolve_letter_template(app, template)?)
+    } else {
+        None
+    };
     let mut pool = lock(&app.renderers);
     // Keyed beside the resume templates' renderers in [`App::renderers`].
-    let renderer = match pool.entry(format!("{template}/letter")) {
+    let renderer = match pool.entry(letter_key) {
         Entry::Occupied(e) => e.into_mut(),
         Entry::Vacant(e) => {
-            let letter = Template::built_in_letter(template)
+            let letter = loaded
+                .or_else(|| Template::built_in_letter(template))
                 .ok_or_else(|| AppError::other(format!("There's no template “{template}”")))?;
             e.insert(Renderer::new(&letter, FontOptions::default()))
         }

@@ -726,6 +726,10 @@ pub struct TemplateRow {
     pub id: String,
     pub name: String,
     pub ats_safe: bool,
+    /// True for a user- or agent-created custom Typst template; false for built-ins.
+    pub custom: bool,
+    /// Built-in template this custom template inherits its cover letter letterhead from.
+    pub base_template: Option<String>,
 }
 
 /// A resume file read for import, before anything is added: where each part goes, and the master it makes.
@@ -1059,11 +1063,28 @@ pub enum BankEdit {
         section_kind: SectionKindDto,
         title: String,
     },
+    RenameSection {
+        section: String,
+        title: String,
+    },
+    RemoveSection {
+        section: String,
+    },
+    RemoveEntry {
+        entry: String,
+    },
     AddSkills {
         group: Option<String>,
         section: Option<String>,
         label: Option<String>,
         items: Vec<String>,
+    },
+    RenameSkillGroup {
+        group: String,
+        label: String,
+    },
+    RemoveSkillGroup {
+        group: String,
     },
     RemoveSkills {
         group: String,
@@ -1094,12 +1115,19 @@ pub struct MasterBulletPick {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 #[ts(export)]
 pub enum MasterEdit {
+    Rename {
+        title: String,
+    },
     IncludeSection {
         section: String,
         after_section: Option<String>,
     },
     ExcludeSection {
         section: String,
+    },
+    SetSectionTitle {
+        section: String,
+        title: Option<String>,
     },
     IncludeEntry {
         entry: String,
@@ -1131,6 +1159,10 @@ pub enum MasterEdit {
         order: Vec<String>,
     },
     ReorderEntries {
+        section: String,
+        order: Vec<String>,
+    },
+    ReorderGroups {
         section: String,
         order: Vec<String>,
     },
@@ -1654,8 +1686,14 @@ pub enum CustomEdit {
     Bullet { entry: String, text: String },
     /// A skill added to a skills line.
     Skill { group: String, item: String },
+    /// A skill removed from a skills line for this posting.
+    RemoveSkill { group: String, item: String },
     /// A bullet or note line in your own words.
     Line { line: String, text: String },
+    /// A bullet cut from the resume for this posting.
+    Cut { bullet: String },
+    /// A bank entry (e.g. certification or project) included for this posting.
+    Include { entry: String, bullets: Vec<String> },
     /// The summary line.
     Summary { text: String },
 }

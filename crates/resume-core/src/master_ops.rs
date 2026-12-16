@@ -73,6 +73,35 @@ pub fn create_master(
     })
 }
 
+/// Renames `master`'s track title to `title`.
+pub fn rename_master(master: &mut Master, title: &str) -> Result<(), MasterOpError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(MasterOpError::EmptyTitle);
+    }
+    master.title = title.to_owned();
+    Ok(())
+}
+
+/// Sets (or clears when `title` is `None` or empty) a per-master section heading override on `section_id`.
+/// When cleared, the master falls back to the bank section's title.
+pub fn set_section_title(
+    master: &mut Master,
+    section_id: &str,
+    title: Option<&str>,
+) -> Result<(), MasterOpError> {
+    let ms = master
+        .sections
+        .iter_mut()
+        .find(|s| s.id == section_id)
+        .ok_or_else(|| MasterOpError::MasterSection(section_id.to_owned()))?;
+    ms.title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(())
+}
+
 /// Ensures bank section `section_id` is on `master`. When absent, inserts it after `after_section_id` (if on the
 /// master), at the start for a `Summary` section, or where the bank's section order puts it. When already present and
 /// `after_section_id` is given, moves it right after that section.
@@ -422,6 +451,29 @@ pub fn reorder_entries(
     }
     out.append(&mut ms.entries);
     ms.entries = out;
+    Ok(())
+}
+
+/// Reorders skills lines within `section_id` on `master` so groups named in `order` appear first in that order,
+/// followed by any remaining groups in their prior order.
+pub fn reorder_groups(
+    master: &mut Master,
+    section_id: &str,
+    order: &[String],
+) -> Result<(), MasterOpError> {
+    let ms = master
+        .sections
+        .iter_mut()
+        .find(|s| s.id == section_id)
+        .ok_or_else(|| MasterOpError::MasterSection(section_id.to_owned()))?;
+    let mut out = Vec::with_capacity(ms.groups.len());
+    for id in order {
+        if let Some(i) = ms.groups.iter().position(|g| g.id == *id) {
+            out.push(ms.groups.remove(i));
+        }
+    }
+    out.append(&mut ms.groups);
+    ms.groups = out;
     Ok(())
 }
 

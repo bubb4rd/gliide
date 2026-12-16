@@ -42,7 +42,23 @@
 
   const standing = $derived(proposalState(review, p));
   const change = $derived(find(review, p.key));
-  const text = $derived(change?.text ?? (p.edit.kind === "skill" ? p.edit.item : p.edit.text));
+  const isRemoval = $derived(p.edit.kind === "cut" || p.edit.kind === "remove-skill");
+  const fallbackText = $derived.by(() => {
+    switch (p.edit.kind) {
+      case "skill":
+      case "remove-skill":
+        return p.edit.item;
+      case "cut":
+        return p.was ?? p.edit.bullet;
+      case "include":
+        return p.edit.entry;
+      case "bullet":
+      case "line":
+      case "summary":
+        return p.edit.text;
+    }
+  });
+  const text = $derived(change?.text ?? fallbackText);
   const was = $derived(p.was ?? change?.was ?? null);
   const notes = $derived([
     ...(change?.state === "left-out" && change.reason ? [`Left out: ${change.reason}`] : []),
@@ -179,30 +195,32 @@
 
   {#if standing === "pending" || standing === "accepted"}
     <div class="body">
-      {#if was && (standing === "pending" || diff) && !editing}
+      {#if was && (standing === "pending" || diff || isRemoval) && !editing}
         <p class="line line--old"><span class="sign" aria-hidden="true">−</span><span class="text">{was}</span></p>
       {/if}
-      <div class={["line", "line--new", standing === "accepted" && !diff && "line--clamp"]}>
-        <span class="sign" aria-hidden="true">+</span>
-        {#if editing}
-          <Textarea
-            size="lg"
-            bind:value={draft}
-            aria-label="Your wording for edit {n}"
-            {@attach (field: HTMLTextAreaElement) => field.focus()}
-            onkeydown={(e) => {
-              e.stopPropagation();
-              if (e.key === "Escape") stopTweak();
-              else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-                e.preventDefault();
-                save();
-              }
-            }}
-          />
-        {:else}
-          <span class="text"><Marked {text} marks={change?.marks ?? []} /></span>
-        {/if}
-      </div>
+      {#if !isRemoval || editing}
+        <div class={["line", "line--new", standing === "accepted" && !diff && "line--clamp"]}>
+          <span class="sign" aria-hidden="true">+</span>
+          {#if editing}
+            <Textarea
+              size="lg"
+              bind:value={draft}
+              aria-label="Your wording for edit {n}"
+              {@attach (field: HTMLTextAreaElement) => field.focus()}
+              onkeydown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Escape") stopTweak();
+                else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                  e.preventDefault();
+                  save();
+                }
+              }}
+            />
+          {:else}
+            <span class="text"><Marked {text} marks={change?.marks ?? []} /></span>
+          {/if}
+        </div>
+      {/if}
       {#if standing === "pending"}
         {#if p.why}
           <p class="why meta"><Icon icon={Info} size={14} /><span>{p.why}</span></p>

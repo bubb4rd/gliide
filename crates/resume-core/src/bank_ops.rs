@@ -106,6 +106,73 @@ pub fn add_section(bank: &mut Bank, kind: SectionKind, title: &str) -> Result<St
     Ok(id)
 }
 
+/// Renames bank section `section_id`'s printed heading to `title` (the default for every master that doesn't set its
+/// own override).
+pub fn rename_section(
+    bank: &mut Bank,
+    section_id: &str,
+    title: &str,
+) -> Result<(), BankOpError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(BankOpError::EmptyTitle);
+    }
+    let sec = bank
+        .sections
+        .iter_mut()
+        .find(|s| s.id == section_id)
+        .ok_or_else(|| BankOpError::Section(section_id.to_owned()))?;
+    sec.title = title.to_owned();
+    Ok(())
+}
+
+/// Removes section `section_id` from `bank` and every master that shows it so every master keeps resolving cleanly.
+pub fn remove_section(
+    bank: &mut Bank,
+    masters: &mut [Master],
+    section_id: &str,
+) -> Result<(), BankOpError> {
+    let pos = bank
+        .sections
+        .iter()
+        .position(|s| s.id == section_id)
+        .ok_or_else(|| BankOpError::Section(section_id.to_owned()))?;
+    bank.sections.remove(pos);
+    for m in masters {
+        m.sections.retain(|s| s.id != section_id);
+    }
+    Ok(())
+}
+
+/// Removes entry `entry_id` from `bank` and every master that shows it, pruning master sections that become empty so
+/// every master keeps resolving cleanly.
+pub fn remove_entry(
+    bank: &mut Bank,
+    masters: &mut [Master],
+    entry_id: &str,
+) -> Result<(), BankOpError> {
+    let mut found = false;
+    for sec in &mut bank.sections {
+        let before = sec.entries.len();
+        sec.entries.retain(|e| e.id != entry_id);
+        if sec.entries.len() != before {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(BankOpError::Entry(entry_id.to_owned()));
+    }
+    for m in masters {
+        for ms in &mut m.sections {
+            ms.entries.retain(|e| e.id != entry_id);
+        }
+        m.sections
+            .retain(|s| !s.entries.is_empty() || !s.groups.is_empty());
+    }
+    Ok(())
+}
+
 /// Adds a full entry (details, notes, tags, url, and initial bullets) at the end of entry-holding `section`: its id.
 /// No master shows it until explicitly included via [`crate::master_ops`].
 pub fn add_entry_full(
@@ -313,10 +380,57 @@ pub fn remove_skills(
                         mg.items.retain(|it| position_ci(&removed, it).is_none());
                     }
                 }
+                ms.groups.retain(|g| !g.items.is_empty());
             }
+            m.sections
+                .retain(|s| !s.entries.is_empty() || !s.groups.is_empty());
         }
     }
     Ok(removed)
+}
+
+/// Renames skills line `group` in `bank` to `label` (every master showing `group` picks up the new label).
+pub fn rename_skill_group(
+    bank: &mut Bank,
+    group: &str,
+    label: &str,
+) -> Result<(), BankOpError> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(BankOpError::EmptyLabel);
+    }
+    let g = find_group_mut(bank, group).ok_or_else(|| BankOpError::Group(group.to_owned()))?;
+    g.label = label.to_owned();
+    Ok(())
+}
+
+/// Removes skills line `group` from `bank` and every master that shows it, pruning master sections that become empty
+/// so every master keeps resolving cleanly.
+pub fn remove_skill_group(
+    bank: &mut Bank,
+    masters: &mut [Master],
+    group: &str,
+) -> Result<(), BankOpError> {
+    let mut found = false;
+    for sec in &mut bank.sections {
+        let before = sec.groups.len();
+        sec.groups.retain(|g| g.id != group);
+        if sec.groups.len() != before {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(BankOpError::Group(group.to_owned()));
+    }
+    for m in masters {
+        for ms in &mut m.sections {
+            ms.groups.retain(|g| g.id != group);
+        }
+        m.sections
+            .retain(|s| !s.entries.is_empty() || !s.groups.is_empty());
+    }
+    Ok(())
 }
 
 /// Sets the bank's summary text, creating a `Summary` section (at index 0) and its single entry with an unlabeled note

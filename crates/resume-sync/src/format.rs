@@ -130,6 +130,8 @@ pub struct PortableSettings {
     pub settings: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_templates: Option<Value>,
 }
 
 /// Explicit representation of `postings.salary` so SQL `NULL` (unset) and JSON `null` (removed) round-trip distinctly.
@@ -378,7 +380,7 @@ impl ParsedSnapshot {
         let has_preferences = self
             .settings
             .as_ref()
-            .is_some_and(|s| s.settings.is_some() || s.feed.is_some());
+            .is_some_and(|s| s.settings.is_some() || s.feed.is_some() || s.custom_templates.is_some());
         BackupManifest {
             has_bank,
             owner_name,
@@ -559,7 +561,7 @@ pub fn export(store: &Store) -> Result<RepoSnapshot, SyncError> {
 
     // 10. Portable settings (explicit allowlist only).
     let portable = export_portable_settings(conn)?;
-    if portable.settings.is_some() || portable.feed.is_some() {
+    if portable.settings.is_some() || portable.feed.is_some() || portable.custom_templates.is_some() {
         snap.insert("settings.json".to_owned(), to_canonical_json(&portable)?);
     }
 
@@ -610,6 +612,7 @@ pub fn validate_snapshot(snapshot: &RepoSnapshot) -> Result<ParsedSnapshot, Sync
             settings = Some(PortableSettings {
                 settings: parsed.settings.and_then(|v| filter_app_settings(&v)),
                 feed: parsed.feed.and_then(|v| filter_feed_settings(&v)),
+                custom_templates: parsed.custom_templates.filter(Value::is_array),
             });
             continue;
         }
@@ -1072,9 +1075,11 @@ const FEED_SETTINGS_ALLOWLIST: &[&str] = &[
 fn export_portable_settings(conn: &Connection) -> Result<PortableSettings, SyncError> {
     let raw_app = read_setting_value(conn, "settings")?;
     let raw_feed = read_setting_value(conn, "feed")?;
+    let raw_templates = read_setting_value(conn, "custom_templates")?;
     Ok(PortableSettings {
         settings: raw_app.as_ref().and_then(filter_app_settings),
         feed: raw_feed.as_ref().and_then(filter_feed_settings),
+        custom_templates: raw_templates.filter(|v| v.as_array().is_some_and(|a| !a.is_empty())),
     })
 }
 
@@ -1133,6 +1138,11 @@ fn import_portable_settings(
         let existing = read_setting_value(conn, "feed")?;
         let merged = merge_shallow_object(existing, incoming);
         write_setting_value(conn, "feed", &merged, now)?;
+    }
+    if let Some(incoming) = &portable.custom_templates
+        && incoming.is_array()
+    {
+        write_setting_value(conn, "custom_templates", incoming, now)?;
     }
     Ok(())
 }

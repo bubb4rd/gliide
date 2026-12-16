@@ -3,6 +3,7 @@
 //! section+entry cards, live Typst Desk preview, atomic accept, inline tweak, and exact revision undo.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{Local, SecondsFormat, Utc};
@@ -11,14 +12,17 @@ use resume_core::bank_ops::{self, BulletDraft, EntryDraft, EntryPatch, SkillTarg
 use resume_core::facts;
 use resume_core::master::MasterBullet;
 use resume_core::master_ops;
+use resume_core::matcher::{self, Page, Status};
 use resume_core::story::Story;
 use resume_core::variants;
-use resume_core::{Master, resolve};
+use resume_core::{Master, Requirements, resolve};
 use resume_llm::Llm;
 use resume_llm::home::{
-    self, HomeAction, HomeActionKind, HomeAppSummary, HomeInput, HomeMasterSummary,
-    HomeMentionSummary, HomeReply, HomeStorySummary, HomeTurnSummary,
+    self, HomeAction, HomeActionKind, HomeAppSummary, HomeAttachedPdf, HomeGapSummary, HomeInput,
+    HomeMasterSummary, HomeMentionSummary, HomeReply, HomeStorySummary, HomeTemplateSummary,
+    HomeTurnSummary,
 };
+use resume_render::{FontOptions, Renderer, Template};
 use resume_store::{Application, ChatThreadRow, ChatTurnRow, Rev, Round};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +34,7 @@ use crate::dto::{
 };
 use crate::error::{AppError, Result};
 use crate::state::{App, DEFAULT_TEMPLATE, blocking, lock, model_call};
+use crate::templates::{self, CustomTemplate};
 use crate::view::sentence_case;
 use crate::{export, jobs, rounds, stories};
 
@@ -50,6 +55,7 @@ enum CreatedRef {
     Variant(usize),
     Group(String),
     Master(String),
+    Template(String),
 }
 
 impl CreatedRef {
@@ -59,7 +65,8 @@ impl CreatedRef {
             | Self::Entry(s)
             | Self::Bullet(s)
             | Self::Group(s)
-            | Self::Master(s) => Some(s.as_str()),
+            | Self::Master(s)
+            | Self::Template(s) => Some(s.as_str()),
             Self::Variant(_) => None,
         }
     }
@@ -78,6 +85,12 @@ struct UndoSnapshot {
     prev_bank_rev: Option<String>,
     prev_master_revs: Vec<(String, String)>,
     created_masters: Vec<String>,
+    #[serde(default)]
+    deleted_masters: Vec<Master>,
+    #[serde(default)]
+    created_templates: Vec<String>,
+    #[serde(default)]
+    prev_templates: Vec<CustomTemplate>,
     created_rounds: Vec<String>,
     prev_rounds: Vec<RoundUndo>,
     created_stories: Vec<String>,
@@ -584,9 +597,10 @@ pub fn tweak(
     }
 
     // Re-validate every pending card with the tweaked fields and rebuild display lines for the tweaked card.
-    let (bank, masters) = snapshot_bank_and_masters(app)?;
+    let (bank, masters, custom_templates) = snapshot_workspace(app)?;
     let mut draft_bank = bank;
     let mut draft_masters = masters;
+    let mut draft_templates = custom_templates;
     let mut refs: HashMap<usize, CreatedRef> = HashMap::new();
     for c in &cards {
         if c.state == HomeActionState::Accepted {
@@ -603,6 +617,7 @@ pub fn tweak(
                 app,
                 &mut draft_bank,
                 &mut draft_masters,
+                &mut draft_templates,
                 &refs,
                 &op.action,
             )?;
@@ -612,7 +627,13 @@ pub fn tweak(
             }
         }
         if i == pos {
-            refresh_card_presentation(c, draft_bank.as_ref(), &draft_masters, &refs);
+            refresh_card_presentation(
+                c,
+                draft_bank.as_ref(),
+                &draft_masters,
+                &draft_templates,
+                &refs,
+            );
         }
         let _ = op_refs;
     }
@@ -650,6 +671,9 @@ pub fn undo(app: &App, turn_id: &str, card_ids: &[String]) -> Result<HomeThreadV
             continue;
         };
         {
+            for tpl in &snap.prev_templates {
+                let _ = templates::put_custom(app, tpl.clone());
+            }
             let store = lock(&app.store);
             if let Some(rev) = &snap.prev_bank_rev
                 && let Some(old_bank) = store.bank_at(&Rev(rev.clone()))?
@@ -660,6 +684,9 @@ pub fn undo(app: &App, turn_id: &str, card_ids: &[String]) -> Result<HomeThreadV
                 if let Some(old_master) = store.master_at(mid, &Rev(rev.clone()))? {
                     store.put_master(&old_master)?;
                 }
+            }
+            for old_master in &snap.deleted_masters {
+                store.put_master(old_master)?;
             }
             for mid in &snap.created_masters {
                 let _ = store.delete_master(mid);
@@ -697,6 +724,9 @@ pub fn undo(app: &App, turn_id: &str, card_ids: &[String]) -> Result<HomeThreadV
                     touched_csv = true;
                 }
             }
+        }
+        for tid in &snap.created_templates {
+            let _ = templates::delete_custom(app, tid, true);
         }
         cards[idx].state = HomeActionState::Undone;
         cards[idx].result_note = Some("Undone".to_owned());
@@ -755,7 +785,7 @@ fn pack_context(
         })
         .unwrap_or_default();
 
-    let (applications, stories_list) = {
+    let (applications, stories_list, stored_reqs) = {
         let store = lock(&app.store);
         let mut next = store.next_rounds()?;
         let apps = store
@@ -790,8 +820,22 @@ fn pack_context(
                     .collect(),
             })
             .collect::<Vec<_>>();
-        (apps, sts)
+        let mut reqs = Vec::new();
+        for p in store.postings()?.into_iter().take(40) {
+            if let Some(r) = store.latest_requirements(&p.id)? {
+                reqs.push(r);
+            }
+        }
+        (apps, sts, reqs)
     };
+
+    let template_summaries = pack_templates(app, message)?;
+    let master_resumes: Vec<&resume_core::Resume> = lib
+        .as_ref()
+        .map(|l| l.masters.iter().map(|(_, _, mp)| &mp.resume).collect())
+        .unwrap_or_default();
+    let top_gaps = compute_top_gaps(&master_resumes, &stored_reqs);
+    let attached_pdfs = read_referenced_pdfs(app, message);
 
     let history: Vec<HomeTurnSummary> = existing_turns
         .iter()
@@ -822,6 +866,9 @@ fn pack_context(
         today: &today,
         bank,
         masters: &masters,
+        templates: &template_summaries,
+        top_gaps: &top_gaps,
+        attached_pdfs: &attached_pdfs,
         applications: &applications,
         stories: &stories_list,
         history: &history,
@@ -830,21 +877,258 @@ fn pack_context(
     }))
 }
 
+fn wants_template_source(message: &str, custom_ids: &[String]) -> bool {
+    let lower = message.to_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "template",
+        "typst",
+        "layout",
+        "margin",
+        "margins",
+        "font",
+        "fonts",
+        "spacing",
+        "accent",
+        "color",
+        "colour",
+        "compact",
+        "modern-sans",
+        "classic-serif",
+        "design",
+        "styling",
+        "stylesheet",
+        "header style",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+        || custom_ids.iter().any(|id| lower.contains(&id.to_lowercase()))
+}
+
+fn pack_templates(app: &App, message: &str) -> Result<Vec<HomeTemplateSummary>> {
+    let custom = templates::list_custom(app)?;
+    let custom_ids: Vec<String> = custom.iter().map(|c| c.id.clone()).collect();
+    let include_source = wants_template_source(message, &custom_ids);
+    let mut out = Vec::new();
+    for id in Template::BUILT_IN {
+        if let Some(t) = Template::built_in(id) {
+            let words = t.manifest.name.replace('-', " ");
+            let mut cs = words.chars();
+            let name = cs
+                .next()
+                .map(|c| c.to_uppercase().chain(cs).collect())
+                .unwrap_or_default();
+            out.push(HomeTemplateSummary {
+                id: t.manifest.name,
+                name,
+                custom: false,
+                base_template: None,
+                ats_safe: t.manifest.ats_safe,
+                source: include_source.then_some(t.source),
+            });
+        }
+    }
+    for ct in custom {
+        out.push(HomeTemplateSummary {
+            id: ct.id,
+            name: ct.name,
+            custom: true,
+            base_template: Some(ct.base_template),
+            ats_safe: ct.ats_safe,
+            source: include_source.then_some(ct.source),
+        });
+    }
+    Ok(out)
+}
+
+/// Computes the top missing skills & certifications across stored job postings that none of the user's current
+/// masters state on the page. Zero LLM calls.
+fn compute_top_gaps(
+    resumes: &[&resume_core::Resume],
+    reqs: &[Requirements],
+) -> Vec<HomeGapSummary> {
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    let pages: Vec<Page> = resumes.iter().map(|r| Page::of_resume(r)).collect();
+    let norm = |t: &str| {
+        t.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    // key -> (display_term, kind_label, postings_count, total_weight)
+    let mut counts: HashMap<String, (String, &'static str, u32, f64)> = HashMap::new();
+    for req in reqs {
+        let mut seen: HashSet<String> = HashSet::new();
+        for cert in &req.certifications {
+            let key = norm(cert);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let covered = pages
+                .iter()
+                .any(|p| !matches!(matcher::find_requirement(p, cert, &[]).0, Status::Missing));
+            if !covered {
+                let entry = counts
+                    .entry(key)
+                    .or_insert_with(|| (cert.clone(), "certification", 0, 0.0));
+                entry.2 += 1;
+                entry.3 += 4.5;
+            }
+        }
+        for sk in &req.skills {
+            let key = norm(&sk.term);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let covered = pages.iter().any(|p| {
+                !matches!(
+                    matcher::find_requirement(p, &sk.term, &sk.aliases).0,
+                    Status::Missing
+                )
+            });
+            if !covered {
+                let kind_label = match sk.kind {
+                    resume_core::requirements::SkillKind::Hard => "hard skill",
+                    resume_core::requirements::SkillKind::Tool => "tool",
+                    resume_core::requirements::SkillKind::Domain => "domain",
+                    resume_core::requirements::SkillKind::Soft => "soft skill",
+                };
+                let entry = counts
+                    .entry(key)
+                    .or_insert_with(|| (sk.term.clone(), kind_label, 0, 0.0));
+                entry.2 += 1;
+                entry.3 += matcher::weight(sk.priority, sk.required);
+            }
+        }
+    }
+    let mut ranked: Vec<(String, &'static str, u32, f64)> = counts.into_values().collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.total_cmp(&a.3)).then(a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .take(10)
+        .map(|(term, kind, postings, _)| HomeGapSummary {
+            term,
+            kind: kind.to_owned(),
+            postings,
+        })
+        .collect()
+}
+
+/// Extracts text from up to 2 local `.pdf` files explicitly referenced by path or export-folder filename in
+/// `message` so the Home agent can diagnose exported resumes directly.
+fn read_referenced_pdfs(app: &App, message: &str) -> Vec<HomeAttachedPdf> {
+    const MAX_PDFS: usize = 2;
+    const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
+    const MAX_PDF_CHARS: usize = 6_000;
+
+    let export_dir = PathBuf::from(&app.settings().export_dir);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let push_path = |p: PathBuf, candidates: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
+        if let Ok(canon) = std::fs::canonicalize(&p)
+            && canon.is_file()
+            && canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            && seen.insert(canon.clone())
+        {
+            candidates.push(canon);
+        }
+    };
+
+    // 1. Explicit paths or filenames ending in `.pdf` in the message (handles `~/...`, `/Users/...`, `C:\...`, or bare `foo.pdf`).
+    for raw in message.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':' | '`'
+            )
+        });
+        let trimmed = trimmed.trim_end_matches('.');
+        if !trimmed.to_lowercase().ends_with(".pdf") {
+            continue;
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            dirs::home_dir().map(|h| h.join(rest))
+        } else {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                Some(p)
+            } else {
+                Some(export_dir.join(trimmed))
+            }
+        };
+        if let Some(p) = expanded {
+            push_path(p, &mut candidates, &mut seen);
+        }
+    }
+
+    // 2. Also match any PDF filename from the export folder that appears verbatim in the message (handles spaces).
+    if candidates.len() < MAX_PDFS
+        && let Ok(entries) = std::fs::read_dir(&export_dir)
+    {
+        let msg_lower = message.to_lowercase();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.to_lowercase().ends_with(".pdf")
+                && msg_lower.contains(&name.to_lowercase())
+            {
+                push_path(path, &mut candidates, &mut seen);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for path in candidates.into_iter().take(MAX_PDFS) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_PDF_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(mut text) = resume_render::pdf_text(bytes) {
+            if text.chars().count() > MAX_PDF_CHARS {
+                text = text.chars().take(MAX_PDF_CHARS).collect::<String>() + "\n…(truncated)";
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.display().to_string());
+            out.push(HomeAttachedPdf { file_name, text });
+        }
+    }
+    out
+}
+
 // ── Dry-run validation & card construction ──────────────────────────────────────────────────────────────────────
 
 fn validate_and_build_cards(
     app: &App,
     actions: &[HomeAction],
 ) -> Result<(Vec<StoredCard>, Vec<HomeSkipped>, Option<String>)> {
-    let (mut draft_bank, mut draft_masters) = snapshot_bank_and_masters(app)?;
+    let (mut draft_bank, mut draft_masters, mut draft_templates) = snapshot_workspace(app)?;
     let mut refs: HashMap<usize, CreatedRef> = HashMap::new();
     let mut valid_ops: Vec<(usize, HomeAction, Option<CreatedRef>, Option<String>)> = Vec::new();
     let mut skipped: Vec<HomeSkipped> = Vec::new();
     let mut preview_master: Option<String> = None;
 
     for (idx, action) in actions.iter().enumerate() {
-        let touched = master_touched_by(action, &refs);
-        match dry_run_single_op(app, &mut draft_bank, &mut draft_masters, &refs, action) {
+        let touched = master_touched_by(action, &draft_masters, &refs);
+        match dry_run_single_op(
+            app,
+            &mut draft_bank,
+            &mut draft_masters,
+            &mut draft_templates,
+            &refs,
+            action,
+        ) {
             Ok(created) => {
                 let effective_master = match (&created, action.kind) {
                     (Some(CreatedRef::Master(id)), HomeActionKind::MasterCreate) => {
@@ -852,7 +1136,9 @@ fn validate_and_build_cards(
                     }
                     _ => touched,
                 };
-                if let Some(m) = effective_master.as_ref() {
+                if let Some(m) = effective_master.as_ref()
+                    && draft_masters.iter().any(|dm| dm.id == *m)
+                {
                     preview_master = Some(m.clone());
                 }
                 if let Some(r) = created.as_ref() {
@@ -921,6 +1207,7 @@ fn validate_and_build_cards(
                 depends_on,
                 draft_bank.as_ref(),
                 &draft_masters,
+                &draft_templates,
                 &refs,
             );
             cards.push(card);
@@ -950,6 +1237,7 @@ fn collect_dependencies(
         check(&op.action.target_id);
         check(&op.action.secondary_id);
         check(&op.action.after_id);
+        check(&op.action.subtitle);
         for item in &op.action.items {
             check(item);
         }
@@ -957,10 +1245,15 @@ fn collect_dependencies(
     deps
 }
 
+fn template_available(name: &str, custom_templates: &[CustomTemplate]) -> bool {
+    Template::BUILT_IN.contains(&name) || custom_templates.iter().any(|t| t.id == name)
+}
+
 fn dry_run_single_op(
     app: &App,
     bank: &mut Option<Bank>,
     masters: &mut Vec<Master>,
+    custom_templates: &mut Vec<CustomTemplate>,
     refs: &HashMap<usize, CreatedRef>,
     action: &HomeAction,
 ) -> Result<Option<CreatedRef>> {
@@ -971,6 +1264,20 @@ fn dry_run_single_op(
             let id = bank_ops::add_section(b, kind, &action.title)
                 .map_err(|e| AppError::other(e.to_string()))?;
             Ok(Some(CreatedRef::Section(id)))
+        }
+        HomeActionKind::BankEditSection => {
+            let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
+            let sec_id = resolve_id(&action.target_id, refs)?;
+            bank_ops::rename_section(b, &sec_id, &action.title)
+                .map_err(|e| AppError::other(e.to_string()))?;
+            Ok(None)
+        }
+        HomeActionKind::BankRemoveSection => {
+            let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
+            let sec_id = resolve_id(&action.target_id, refs)?;
+            bank_ops::remove_section(b, masters, &sec_id)
+                .map_err(|e| AppError::other(e.to_string()))?;
+            Ok(None)
         }
         HomeActionKind::BankAddEntry => {
             let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
@@ -985,6 +1292,13 @@ fn dry_run_single_op(
             let entry_id = resolve_id(&action.target_id, refs)?;
             let patch = entry_patch_from_action(action);
             bank_ops::edit_entry_partial(b, &entry_id, patch)
+                .map_err(|e| AppError::other(e.to_string()))?;
+            Ok(None)
+        }
+        HomeActionKind::BankRemoveEntry => {
+            let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
+            let entry_id = resolve_id(&action.target_id, refs)?;
+            bank_ops::remove_entry(b, masters, &entry_id)
                 .map_err(|e| AppError::other(e.to_string()))?;
             Ok(None)
         }
@@ -1013,6 +1327,13 @@ fn dry_run_single_op(
             if action.text.is_empty() && action.items.is_empty() {
                 return Err(AppError::other("Provide updated bullet wording or skills"));
             }
+            Ok(None)
+        }
+        HomeActionKind::BankRemoveBullet => {
+            let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
+            let bullet_id = resolve_id(&action.target_id, refs)?;
+            variants::remove_bullet(b, masters, &bullet_id)
+                .map_err(|e| AppError::other(e.to_string()))?;
             Ok(None)
         }
         HomeActionKind::BankAddVariant => {
@@ -1066,6 +1387,20 @@ fn dry_run_single_op(
             };
             Ok(Some(CreatedRef::Group(group_id)))
         }
+        HomeActionKind::BankEditSkillGroup => {
+            let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
+            let gid = resolve_id(&action.target_id, refs)?;
+            bank_ops::rename_skill_group(b, &gid, &action.title)
+                .map_err(|e| AppError::other(e.to_string()))?;
+            Ok(None)
+        }
+        HomeActionKind::BankRemoveSkillGroup => {
+            let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
+            let gid = resolve_id(&action.target_id, refs)?;
+            bank_ops::remove_skill_group(b, masters, &gid)
+                .map_err(|e| AppError::other(e.to_string()))?;
+            Ok(None)
+        }
         HomeActionKind::BankRemoveSkills => {
             let b = bank.as_mut().ok_or_else(AppError::no_bank)?;
             let gid = resolve_id(&action.target_id, refs)?;
@@ -1104,11 +1439,11 @@ fn dry_run_single_op(
             let b = bank.as_ref().ok_or_else(AppError::no_bank)?;
             let ids: Vec<String> = masters.iter().map(|m| m.id.clone()).collect();
             let template = if action.subtitle.is_empty() {
-                DEFAULT_TEMPLATE
+                DEFAULT_TEMPLATE.to_owned()
             } else {
-                action.subtitle.as_str()
+                resolve_id(&action.subtitle, refs)?
             };
-            if !resume_render::Template::BUILT_IN.contains(&template) {
+            if !template_available(&template, custom_templates) {
                 return Err(AppError::other(format!("There's no template “{template}”")));
             }
             let page_limit = action.number.unwrap_or(1);
@@ -1123,12 +1458,22 @@ fn dry_run_single_op(
             } else {
                 None
             };
-            let created = master_ops::create_master(&ids, &action.title, template, page_limit, source)
-                .map_err(|e| AppError::other(e.to_string()))?;
+            let created =
+                master_ops::create_master(&ids, &action.title, &template, page_limit, source)
+                    .map_err(|e| AppError::other(e.to_string()))?;
             resolve(b, &created)?;
             let id = created.id.clone();
             masters.push(created);
             Ok(Some(CreatedRef::Master(id)))
+        }
+        HomeActionKind::MasterDelete => {
+            let mid = resolve_id(&action.target_id, refs)?;
+            let pos = masters
+                .iter()
+                .position(|m| m.id == mid)
+                .ok_or_else(|| AppError::missing(format!("No resume “{mid}”")))?;
+            masters.remove(pos);
+            Ok(None)
         }
         HomeActionKind::MasterSetVisibility => {
             let b = bank.as_ref().ok_or_else(AppError::no_bank)?;
@@ -1151,6 +1496,11 @@ fn dry_run_single_op(
                     let sec = resolve_id(&action.secondary_id, refs)?;
                     master_ops::exclude_section(master, &sec);
                     Ok(())
+                }
+                "set_section_title" => {
+                    let sec = resolve_id(&action.secondary_id, refs)?;
+                    let heading = (!action.title.is_empty()).then_some(action.title.as_str());
+                    master_ops::set_section_title(master, &sec, heading)
                 }
                 "include_entry" => {
                     let eid = resolve_id(&action.secondary_id, refs)?;
@@ -1220,6 +1570,14 @@ fn dry_run_single_op(
                     }
                     master_ops::reorder_entries(master, &sec, &order)
                 }
+                "reorder_groups" => {
+                    let sec = resolve_id(&action.secondary_id, refs)?;
+                    let mut order = Vec::new();
+                    for g in &action.items {
+                        order.push(resolve_id(g, refs)?);
+                    }
+                    master_ops::reorder_groups(master, &sec, &order)
+                }
                 other => {
                     return Err(AppError::other(format!(
                         "Unknown master visibility operation “{other}”"
@@ -1236,14 +1594,16 @@ fn dry_run_single_op(
                 .iter_mut()
                 .find(|m| m.id == mid)
                 .ok_or_else(|| AppError::missing(format!("No resume “{mid}”")))?;
+            if !action.title.is_empty() {
+                master_ops::rename_master(master, &action.title)
+                    .map_err(|e| AppError::other(e.to_string()))?;
+            }
             if !action.subtitle.is_empty() {
-                if !resume_render::Template::BUILT_IN.contains(&action.subtitle.as_str()) {
-                    return Err(AppError::other(format!(
-                        "There's no template “{}”",
-                        action.subtitle
-                    )));
+                let tpl = resolve_id(&action.subtitle, refs)?;
+                if !template_available(&tpl, custom_templates) {
+                    return Err(AppError::other(format!("There's no template “{tpl}”")));
                 }
-                master.template.clone_from(&action.subtitle);
+                master.template = tpl;
             }
             if let Some(limit) = action.number {
                 if !(1..=2).contains(&limit) {
@@ -1258,6 +1618,80 @@ fn dry_run_single_op(
             if !masters.iter().any(|m| m.id == mid) {
                 return Err(AppError::missing(format!("No resume “{mid}”")));
             }
+            Ok(None)
+        }
+        HomeActionKind::TemplateCreate => {
+            let name = action.title.trim();
+            if name.is_empty() {
+                return Err(AppError::other("A template needs a name"));
+            }
+            if action.text.trim().is_empty() {
+                return Err(AppError::other("A template needs Typst source code"));
+            }
+            let base = if !action.secondary_id.is_empty()
+                && Template::BUILT_IN.contains(&action.secondary_id.as_str())
+            {
+                action.secondary_id.clone()
+            } else {
+                DEFAULT_TEMPLATE.to_owned()
+            };
+            let id = templates::unique_id(custom_templates, name);
+            let tpl = CustomTemplate {
+                id: id.clone(),
+                name: name.to_owned(),
+                base_template: base,
+                source: action.text.clone(),
+                ats_safe: true,
+                columns: 1,
+                updated_at: String::new(),
+            };
+            templates::check_template(&tpl, bank.as_ref(), masters)?;
+            custom_templates.push(tpl);
+            Ok(Some(CreatedRef::Template(id)))
+        }
+        HomeActionKind::TemplateEdit => {
+            let tid = resolve_id(&action.target_id, refs)?;
+            if Template::BUILT_IN.contains(&tid.as_str()) {
+                return Err(AppError::other(format!(
+                    "Built-in template “{tid}” can't be overwritten; create a custom template instead"
+                )));
+            }
+            let pos = custom_templates
+                .iter()
+                .position(|t| t.id == tid)
+                .ok_or_else(|| AppError::missing(format!("No custom template “{tid}”")))?;
+            if action.title.is_empty() && action.text.is_empty() {
+                return Err(AppError::other("Provide a new template name or Typst source"));
+            }
+            let mut updated = custom_templates[pos].clone();
+            if !action.title.is_empty() {
+                updated.name = action.title.clone();
+            }
+            if !action.text.is_empty() {
+                updated.source = action.text.clone();
+                templates::check_template(&updated, bank.as_ref(), masters)?;
+            }
+            custom_templates[pos] = updated;
+            Ok(None)
+        }
+        HomeActionKind::TemplateDelete => {
+            let tid = resolve_id(&action.target_id, refs)?;
+            if Template::BUILT_IN.contains(&tid.as_str()) {
+                return Err(AppError::other(format!(
+                    "Built-in template “{tid}” can't be deleted"
+                )));
+            }
+            let pos = custom_templates
+                .iter()
+                .position(|t| t.id == tid)
+                .ok_or_else(|| AppError::missing(format!("No custom template “{tid}”")))?;
+            if let Some(m) = masters.iter().find(|m| m.template == tid) {
+                return Err(AppError::other(format!(
+                    "Template “{tid}” is used by “{}”; switch that resume's template first",
+                    m.title
+                )));
+            }
+            custom_templates.remove(pos);
             Ok(None)
         }
         HomeActionKind::JobAdd => {
@@ -1344,8 +1778,8 @@ fn apply_card_sync(
     let mut route: Option<String> = None;
     let mut result_note: Option<String> = None;
 
-    // Load live bank & masters once for bank/master ops.
-    let (prev_bank_rev, mut bank, prev_master_map, mut masters) = {
+    // Load live bank, masters, and custom templates once for bank/master/template ops.
+    let (prev_bank_rev, mut bank, prev_master_map, mut masters, mut custom_templates) = {
         let store = lock(&app.store);
         let (prev_b_rev, b) = match store.bank()? {
             Some((r, b)) => (Some(r.0), Some(b)),
@@ -1358,10 +1792,14 @@ fn apply_card_sync(
             rev_map.insert(m.id.clone(), r.0);
             m_vec.push(m);
         }
-        (prev_b_rev, b, rev_map, m_vec)
+        let tpls = store
+            .setting::<Vec<CustomTemplate>>(templates::CUSTOM_TEMPLATES_KEY)?
+            .unwrap_or_default();
+        (prev_b_rev, b, rev_map, m_vec, tpls)
     };
     let bank_before = bank.clone();
     let masters_before = masters.clone();
+    let templates_before = custom_templates.clone();
 
     let mut bank_or_master_mutated = false;
 
@@ -1369,28 +1807,47 @@ fn apply_card_sync(
         let a = &op.action;
         match a.kind {
             HomeActionKind::BankAddSection
+            | HomeActionKind::BankEditSection
+            | HomeActionKind::BankRemoveSection
             | HomeActionKind::BankAddEntry
             | HomeActionKind::BankEditEntry
+            | HomeActionKind::BankRemoveEntry
             | HomeActionKind::BankAddBullet
             | HomeActionKind::BankEditBullet
+            | HomeActionKind::BankRemoveBullet
             | HomeActionKind::BankAddVariant
             | HomeActionKind::BankAddFact
             | HomeActionKind::BankAddSkills
+            | HomeActionKind::BankEditSkillGroup
+            | HomeActionKind::BankRemoveSkillGroup
             | HomeActionKind::BankRemoveSkills
             | HomeActionKind::BankSetSummary
             | HomeActionKind::BankEditContact
             | HomeActionKind::MasterCreate
+            | HomeActionKind::MasterDelete
             | HomeActionKind::MasterSetVisibility
-            | HomeActionKind::MasterSetOptions => {
-                let maybe_m = master_touched_by(a, &refs);
-                let created = dry_run_single_op(app, &mut bank, &mut masters, &refs, a)?;
+            | HomeActionKind::MasterSetOptions
+            | HomeActionKind::TemplateCreate
+            | HomeActionKind::TemplateEdit
+            | HomeActionKind::TemplateDelete => {
+                let maybe_m = master_touched_by(a, &masters, &refs);
+                let created = dry_run_single_op(
+                    app,
+                    &mut bank,
+                    &mut masters,
+                    &mut custom_templates,
+                    &refs,
+                    a,
+                )?;
                 if let Some(ref r) = created {
                     if let CreatedRef::Master(id) = r {
                         touched_master = Some(id.clone());
                     }
                     refs.insert(op.orig_index, r.clone());
                     created_refs.insert(op.orig_index, r.clone());
-                } else if let Some(m) = maybe_m {
+                } else if let Some(m) = maybe_m
+                    && masters.iter().any(|cur| cur.id == m)
+                {
                     touched_master = Some(m);
                 }
                 bank_or_master_mutated = true;
@@ -1524,31 +1981,65 @@ fn apply_card_sync(
     }
 
     if bank_or_master_mutated {
-        let store = lock(&app.store);
-        if bank != bank_before
-            && let Some(b) = &bank
-        {
-            if let Some(prev_r) = prev_bank_rev {
-                undo.prev_bank_rev = Some(prev_r);
-            }
-            store.put_bank(b)?;
-            undo_has_changes = true;
-        }
-        for m in &masters {
-            match masters_before.iter().find(|old| old.id == m.id) {
-                Some(old) if old != m => {
-                    if let Some(prev_r) = prev_master_map.get(&m.id) {
-                        undo.prev_master_revs.push((m.id.clone(), prev_r.clone()));
-                    }
-                    store.put_master(m)?;
+        // 1. Save created/edited custom templates first so masters referencing them resolve immediately.
+        for tpl in &custom_templates {
+            match templates_before.iter().find(|old| old.id == tpl.id) {
+                Some(old) if old != tpl => {
+                    undo.prev_templates.push(old.clone());
+                    templates::put_custom(app, tpl.clone())?;
                     undo_has_changes = true;
                 }
                 None => {
-                    store.put_master(m)?;
-                    undo.created_masters.push(m.id.clone());
+                    templates::put_custom(app, tpl.clone())?;
+                    undo.created_templates.push(tpl.id.clone());
                     undo_has_changes = true;
                 }
                 _ => {}
+            }
+        }
+        // 2. Save bank and master creations/updates/deletions.
+        {
+            let store = lock(&app.store);
+            if bank != bank_before
+                && let Some(b) = &bank
+            {
+                if let Some(prev_r) = prev_bank_rev {
+                    undo.prev_bank_rev = Some(prev_r);
+                }
+                store.put_bank(b)?;
+                undo_has_changes = true;
+            }
+            for m in &masters {
+                match masters_before.iter().find(|old| old.id == m.id) {
+                    Some(old) if old != m => {
+                        if let Some(prev_r) = prev_master_map.get(&m.id) {
+                            undo.prev_master_revs.push((m.id.clone(), prev_r.clone()));
+                        }
+                        store.put_master(m)?;
+                        undo_has_changes = true;
+                    }
+                    None => {
+                        store.put_master(m)?;
+                        undo.created_masters.push(m.id.clone());
+                        undo_has_changes = true;
+                    }
+                    _ => {}
+                }
+            }
+            for old in &masters_before {
+                if !masters.iter().any(|cur| cur.id == old.id) {
+                    store.delete_master(&old.id)?;
+                    undo.deleted_masters.push(old.clone());
+                    undo_has_changes = true;
+                }
+            }
+        }
+        // 3. Delete removed custom templates after master updates (so references are already cleared).
+        for old in &templates_before {
+            if !custom_templates.iter().any(|cur| cur.id == old.id) {
+                templates::delete_custom(app, &old.id, true)?;
+                undo.prev_templates.push(old.clone());
+                undo_has_changes = true;
             }
         }
     }
@@ -1623,7 +2114,8 @@ fn render_preview_snapshot(
     master_id: &str,
     cards: &[StoredCard],
 ) -> Result<Option<HomePreviewSnapshot>> {
-    let (mut draft_bank, mut draft_masters) = snapshot_bank_and_masters(app)?;
+    let (mut draft_bank, mut draft_masters, mut draft_templates) = snapshot_workspace(app)?;
+    let stored_templates = draft_templates.clone();
     let mut refs: HashMap<usize, CreatedRef> = HashMap::new();
     for c in cards {
         if c.state == HomeActionState::Accepted {
@@ -1637,9 +2129,14 @@ fn render_preview_snapshot(
             continue;
         }
         for op in &c.ops {
-            if let Ok(created) =
-                dry_run_single_op(app, &mut draft_bank, &mut draft_masters, &refs, &op.action)
-            {
+            if let Ok(created) = dry_run_single_op(
+                app,
+                &mut draft_bank,
+                &mut draft_masters,
+                &mut draft_templates,
+                &refs,
+                &op.action,
+            ) {
                 if let Some(r) = created {
                     refs.insert(op.orig_index, r);
                 }
@@ -1656,10 +2153,24 @@ fn render_preview_snapshot(
     };
     let resolved = resolve(bank, master)?;
     let json = serde_json::to_string(&resolved)?;
-    let (pages, page_count) = app.with_renderer(master, |r| {
+    // If the master uses a draft-created or draft-edited custom template, render with its draft source directly!
+    let draft_tpl = draft_templates.iter().find(|t| {
+        t.id == master.template
+            && stored_templates
+                .iter()
+                .find(|old| old.id == t.id)
+                .is_none_or(|old| old != *t)
+    });
+    let (pages, page_count) = if let Some(ct) = draft_tpl {
+        let mut r = Renderer::new(&ct.to_render_template(), FontOptions::default());
         let rendered = r.render(&json, false)?;
-        Ok((rendered.svgs(), rendered.metrics.pages))
-    })?;
+        (rendered.svgs(), rendered.metrics.pages)
+    } else {
+        app.with_renderer(master, |r| {
+            let rendered = r.render(&json, false)?;
+            Ok((rendered.svgs(), rendered.metrics.pages))
+        })?
+    };
 
     Ok(Some(HomePreviewSnapshot {
         master_id: master.id.clone(),
@@ -1713,6 +2224,7 @@ fn build_coalesced_section_entry_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_single_card(
     card_id: &str,
     index: u32,
@@ -1720,6 +2232,7 @@ fn build_single_card(
     depends_on: Vec<String>,
     bank: Option<&Bank>,
     masters: &[Master],
+    custom_templates: &[CustomTemplate],
     refs: &HashMap<usize, CreatedRef>,
 ) -> StoredCard {
     let a = ops[0].action.clone();
@@ -1741,7 +2254,7 @@ fn build_single_card(
         created_refs: HashMap::new(),
         undo: None,
     };
-    refresh_card_presentation(&mut card, bank, masters, refs);
+    refresh_card_presentation(&mut card, bank, masters, custom_templates, refs);
     card
 }
 
@@ -1749,6 +2262,7 @@ fn refresh_card_presentation(
     card: &mut StoredCard,
     bank: Option<&Bank>,
     masters: &[Master],
+    custom_templates: &[CustomTemplate],
     refs: &HashMap<usize, CreatedRef>,
 ) {
     if card.ops.len() >= 2
@@ -1795,6 +2309,25 @@ fn refresh_card_presentation(
         .map(|e| e.name.clone())
         .unwrap_or(id)
     };
+    let group_label = |raw: &str| -> String {
+        let id = resolve_id(raw, refs).unwrap_or_else(|_| raw.to_owned());
+        bank.and_then(|b| {
+            b.sections
+                .iter()
+                .flat_map(|s| &s.groups)
+                .find(|g| g.id == id)
+        })
+        .map(|g| g.label.clone())
+        .unwrap_or(id)
+    };
+    let template_name = |raw: &str| -> String {
+        let id = resolve_id(raw, refs).unwrap_or_else(|_| raw.to_owned());
+        custom_templates
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.name.clone())
+            .unwrap_or(id)
+    };
 
     match a.kind {
         HomeActionKind::BankAddSection => {
@@ -1805,6 +2338,26 @@ fn refresh_card_presentation(
                 kind: HomeDiffKind::Add,
                 label: "Section".into(),
                 text: format!("{t} ({})", a.op),
+            });
+        }
+        HomeActionKind::BankEditSection => {
+            let sec = section_title(&a.target_id);
+            card.breadcrumb = format!("Experience › {sec}");
+            card.title = format!("Rename section to {}", sentence_case(&a.title));
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Add,
+                label: "Heading".into(),
+                text: a.title.clone(),
+            });
+        }
+        HomeActionKind::BankRemoveSection => {
+            let sec = section_title(&a.target_id);
+            card.breadcrumb = format!("Experience › {sec}");
+            card.title = format!("Remove {sec} section");
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Remove,
+                label: "Section".into(),
+                text: sec,
             });
         }
         HomeActionKind::BankAddEntry => {
@@ -1818,6 +2371,16 @@ fn refresh_card_presentation(
             card.breadcrumb = format!("Experience › {name}");
             card.title = format!("Update {name}");
             push_entry_lines(&mut card.lines, &a);
+        }
+        HomeActionKind::BankRemoveEntry => {
+            let name = entry_name(&a.target_id);
+            card.breadcrumb = format!("Experience › {name}");
+            card.title = format!("Remove {name}");
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Remove,
+                label: "Entry".into(),
+                text: name,
+            });
         }
         HomeActionKind::BankAddBullet => {
             let name = entry_name(&a.target_id);
@@ -1854,6 +2417,15 @@ fn refresh_card_presentation(
                 });
             }
         }
+        HomeActionKind::BankRemoveBullet => {
+            card.breadcrumb = format!("Experience › {}", a.target_id);
+            card.title = "Remove bullet".into();
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Remove,
+                label: "Bullet".into(),
+                text: a.target_id.clone(),
+            });
+        }
         HomeActionKind::BankAddVariant => {
             card.breadcrumb = format!("Experience › {}", a.target_id);
             card.title = "Add bullet wording variant".into();
@@ -1877,7 +2449,7 @@ fn refresh_card_presentation(
             let label = if !a.title.is_empty() {
                 a.title.clone()
             } else {
-                a.target_id.clone()
+                group_label(&a.target_id)
             };
             card.breadcrumb = format!("Experience › Skills ({label})");
             card.title = format!("Add skills to {label}");
@@ -1887,8 +2459,29 @@ fn refresh_card_presentation(
                 text: a.items.join(", "),
             });
         }
+        HomeActionKind::BankEditSkillGroup => {
+            let old = group_label(&a.target_id);
+            card.breadcrumb = format!("Experience › Skills ({old})");
+            card.title = format!("Rename skills line to {}", a.title);
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Add,
+                label: "Label".into(),
+                text: a.title.clone(),
+            });
+        }
+        HomeActionKind::BankRemoveSkillGroup => {
+            let old = group_label(&a.target_id);
+            card.breadcrumb = format!("Experience › Skills ({old})");
+            card.title = format!("Remove skills line “{old}”");
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Remove,
+                label: "Skills line".into(),
+                text: old,
+            });
+        }
         HomeActionKind::BankRemoveSkills => {
-            card.breadcrumb = format!("Experience › Skills ({})", a.target_id);
+            let old = group_label(&a.target_id);
+            card.breadcrumb = format!("Experience › Skills ({old})");
             card.title = "Remove skills from bank".into();
             card.lines.push(HomeDiffLine {
                 kind: HomeDiffKind::Remove,
@@ -1940,6 +2533,13 @@ fn refresh_card_presentation(
                     if a.number.unwrap_or(1) == 1 { "" } else { "s" }
                 ),
             });
+            if !a.subtitle.is_empty() {
+                card.lines.push(HomeDiffLine {
+                    kind: HomeDiffKind::Context,
+                    label: "Template".into(),
+                    text: template_name(&a.subtitle),
+                });
+            }
             if !a.secondary_id.is_empty() {
                 card.lines.push(HomeDiffLine {
                     kind: HomeDiffKind::Context,
@@ -1947,6 +2547,16 @@ fn refresh_card_presentation(
                     text: master_title(&a.secondary_id),
                 });
             }
+        }
+        HomeActionKind::MasterDelete => {
+            let m = master_title(&a.target_id);
+            card.breadcrumb = format!("Resumes › {m}");
+            card.title = format!("Delete resume “{m}”");
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Remove,
+                label: "Resume".into(),
+                text: m,
+            });
         }
         HomeActionKind::MasterSetVisibility => {
             let m = master_title(&a.target_id);
@@ -1988,6 +2598,24 @@ fn refresh_card_presentation(
                         text: s,
                     });
                 }
+                "set_section_title" => {
+                    let s = section_title(&a.secondary_id);
+                    if a.title.is_empty() {
+                        card.title = format!("Reset {s} heading on {m}");
+                        card.lines.push(HomeDiffLine {
+                            kind: HomeDiffKind::Context,
+                            label: "Heading".into(),
+                            text: format!("Use bank default ({s})"),
+                        });
+                    } else {
+                        card.title = format!("Set {s} heading on {m}");
+                        card.lines.push(HomeDiffLine {
+                            kind: HomeDiffKind::Add,
+                            label: "Heading".into(),
+                            text: a.title.clone(),
+                        });
+                    }
+                }
                 "include_bullet" => {
                     card.title = format!("Show bullet on {m}");
                     card.lines.push(HomeDiffLine {
@@ -2005,7 +2633,8 @@ fn refresh_card_presentation(
                     });
                 }
                 "set_skills" => {
-                    card.title = format!("Update skills on {m}");
+                    let label = group_label(&a.secondary_id);
+                    card.title = format!("Update {label} on {m}");
                     if !a.items.is_empty() {
                         card.lines.push(HomeDiffLine {
                             kind: HomeDiffKind::Add,
@@ -2021,7 +2650,7 @@ fn refresh_card_presentation(
                         });
                     }
                 }
-                "reorder_sections" | "reorder_entries" => {
+                "reorder_sections" | "reorder_entries" | "reorder_groups" => {
                     card.title = format!("Reorder {m}");
                     card.lines.push(HomeDiffLine {
                         kind: HomeDiffKind::Context,
@@ -2044,12 +2673,23 @@ fn refresh_card_presentation(
         HomeActionKind::MasterSetOptions => {
             let m = master_title(&a.target_id);
             card.breadcrumb = format!("Resumes › {m}");
-            card.title = format!("Update {m} layout");
+            card.title = if !a.title.is_empty() && a.subtitle.is_empty() && a.number.is_none() {
+                format!("Rename {m} to {}", a.title)
+            } else {
+                format!("Update {m} options")
+            };
+            if !a.title.is_empty() {
+                card.lines.push(HomeDiffLine {
+                    kind: HomeDiffKind::Add,
+                    label: "Title".into(),
+                    text: a.title.clone(),
+                });
+            }
             if !a.subtitle.is_empty() {
                 card.lines.push(HomeDiffLine {
                     kind: HomeDiffKind::Add,
                     label: "Template".into(),
-                    text: a.subtitle.clone(),
+                    text: template_name(&a.subtitle),
                 });
             }
             if let Some(n) = a.number {
@@ -2068,6 +2708,54 @@ fn refresh_card_presentation(
                 kind: HomeDiffKind::Context,
                 label: "Output".into(),
                 text: format!("Exports {m} directly to your export folder"),
+            });
+        }
+        HomeActionKind::TemplateCreate => {
+            card.breadcrumb = "Resumes › New template".into();
+            card.title = format!("Create template “{}”", a.title);
+            let base = if a.secondary_id.is_empty() {
+                DEFAULT_TEMPLATE
+            } else {
+                a.secondary_id.as_str()
+            };
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Add,
+                label: "Template".into(),
+                text: format!("{} (based on {base}, Typst validated)", a.title),
+            });
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Context,
+                label: "Source".into(),
+                text: format!("{} lines of Typst", a.text.lines().count()),
+            });
+        }
+        HomeActionKind::TemplateEdit => {
+            let name = template_name(&a.target_id);
+            card.breadcrumb = format!("Resumes › Template ({name})");
+            card.title = format!("Update template “{name}”");
+            if !a.title.is_empty() {
+                card.lines.push(HomeDiffLine {
+                    kind: HomeDiffKind::Add,
+                    label: "Name".into(),
+                    text: a.title.clone(),
+                });
+            }
+            if !a.text.is_empty() {
+                card.lines.push(HomeDiffLine {
+                    kind: HomeDiffKind::Add,
+                    label: "Source".into(),
+                    text: format!("{} lines of Typst (validated)", a.text.lines().count()),
+                });
+            }
+        }
+        HomeActionKind::TemplateDelete => {
+            let name = template_name(&a.target_id);
+            card.breadcrumb = format!("Resumes › Template ({name})");
+            card.title = format!("Delete template “{name}”");
+            card.lines.push(HomeDiffLine {
+                kind: HomeDiffKind::Remove,
+                label: "Template".into(),
+                text: name,
             });
         }
         HomeActionKind::JobAdd => {
@@ -2207,11 +2895,14 @@ fn load_turn_cards(app: &App, turn_id: &str) -> Result<(ChatTurnRow, Vec<StoredC
     Ok((turn, cards))
 }
 
-fn snapshot_bank_and_masters(app: &App) -> Result<(Option<Bank>, Vec<Master>)> {
+fn snapshot_workspace(app: &App) -> Result<(Option<Bank>, Vec<Master>, Vec<CustomTemplate>)> {
     let store = lock(&app.store);
     let bank = store.bank()?.map(|(_, b)| b);
     let masters = store.masters()?.into_iter().map(|(_, m)| m).collect();
-    Ok((bank, masters))
+    let custom_templates = store
+        .setting::<Vec<CustomTemplate>>(templates::CUSTOM_TEMPLATES_KEY)?
+        .unwrap_or_default();
+    Ok((bank, masters, custom_templates))
 }
 
 fn resolve_accept_order(cards: &[StoredCard], requested: &[String]) -> Result<Vec<usize>> {
@@ -2305,11 +2996,25 @@ fn split_after_anchor(bank: &Bank, anchor: Option<&str>) -> (Option<String>, Opt
     }
 }
 
-fn master_touched_by(action: &HomeAction, refs: &HashMap<usize, CreatedRef>) -> Option<String> {
+fn master_touched_by(
+    action: &HomeAction,
+    masters: &[Master],
+    refs: &HashMap<usize, CreatedRef>,
+) -> Option<String> {
     match action.kind {
         HomeActionKind::MasterSetVisibility
         | HomeActionKind::MasterSetOptions
         | HomeActionKind::MasterExportPdf => resolve_id(&action.target_id, refs).ok(),
+        HomeActionKind::TemplateEdit => {
+            let tid = resolve_id(&action.target_id, refs).ok()?;
+            masters
+                .iter()
+                .find(|m| m.template == tid)
+                .map(|m| m.id.clone())
+        }
+        HomeActionKind::BankEditSection | HomeActionKind::BankEditSkillGroup => {
+            masters.first().map(|m| m.id.clone())
+        }
         _ => None,
     }
 }
@@ -2375,20 +3080,30 @@ fn editable_fields(a: &HomeAction) -> HomeActionPatch {
 fn action_domain(kind: HomeActionKind) -> HomeActionDomain {
     match kind {
         HomeActionKind::BankAddSection
+        | HomeActionKind::BankEditSection
+        | HomeActionKind::BankRemoveSection
         | HomeActionKind::BankAddEntry
         | HomeActionKind::BankEditEntry
+        | HomeActionKind::BankRemoveEntry
         | HomeActionKind::BankAddBullet
         | HomeActionKind::BankEditBullet
+        | HomeActionKind::BankRemoveBullet
         | HomeActionKind::BankAddVariant
         | HomeActionKind::BankAddFact
         | HomeActionKind::BankAddSkills
+        | HomeActionKind::BankEditSkillGroup
+        | HomeActionKind::BankRemoveSkillGroup
         | HomeActionKind::BankRemoveSkills
         | HomeActionKind::BankSetSummary
         | HomeActionKind::BankEditContact => HomeActionDomain::Bank,
         HomeActionKind::MasterCreate
+        | HomeActionKind::MasterDelete
         | HomeActionKind::MasterSetVisibility
         | HomeActionKind::MasterSetOptions
-        | HomeActionKind::MasterExportPdf => HomeActionDomain::Master,
+        | HomeActionKind::MasterExportPdf
+        | HomeActionKind::TemplateCreate
+        | HomeActionKind::TemplateEdit
+        | HomeActionKind::TemplateDelete => HomeActionDomain::Master,
         HomeActionKind::JobAdd | HomeActionKind::AppUpdate | HomeActionKind::RoundSave => {
             HomeActionDomain::Jobs
         }
@@ -2398,8 +3113,16 @@ fn action_domain(kind: HomeActionKind) -> HomeActionDomain {
 }
 
 fn is_destructive(a: &HomeAction) -> bool {
-    matches!(a.kind, HomeActionKind::BankRemoveSkills)
-        || (a.kind == HomeActionKind::BankEditContact && a.op.eq_ignore_ascii_case("remove"))
+    matches!(
+        a.kind,
+        HomeActionKind::BankRemoveSection
+            | HomeActionKind::BankRemoveEntry
+            | HomeActionKind::BankRemoveBullet
+            | HomeActionKind::BankRemoveSkillGroup
+            | HomeActionKind::BankRemoveSkills
+            | HomeActionKind::MasterDelete
+            | HomeActionKind::TemplateDelete
+    ) || (a.kind == HomeActionKind::BankEditContact && a.op.eq_ignore_ascii_case("remove"))
         || (a.kind == HomeActionKind::MasterSetVisibility
             && matches!(
                 a.op.as_str(),
@@ -2410,7 +3133,14 @@ fn is_destructive(a: &HomeAction) -> bool {
 fn is_tweakable(kind: HomeActionKind) -> bool {
     !matches!(
         kind,
-        HomeActionKind::MasterExportPdf | HomeActionKind::UiNavigate
+        HomeActionKind::MasterExportPdf
+            | HomeActionKind::UiNavigate
+            | HomeActionKind::MasterDelete
+            | HomeActionKind::TemplateDelete
+            | HomeActionKind::BankRemoveSection
+            | HomeActionKind::BankRemoveEntry
+            | HomeActionKind::BankRemoveBullet
+            | HomeActionKind::BankRemoveSkillGroup
     )
 }
 
@@ -2418,17 +3148,27 @@ fn default_route(a: &HomeAction) -> Option<String> {
     match a.kind {
         HomeActionKind::UiNavigate => Some(a.place.clone()),
         HomeActionKind::MasterCreate
+        | HomeActionKind::MasterDelete
         | HomeActionKind::MasterSetVisibility
         | HomeActionKind::MasterSetOptions
-        | HomeActionKind::MasterExportPdf => Some("/masters".to_owned()),
+        | HomeActionKind::MasterExportPdf
+        | HomeActionKind::TemplateCreate
+        | HomeActionKind::TemplateEdit
+        | HomeActionKind::TemplateDelete => Some("/masters".to_owned()),
         HomeActionKind::BankAddSection
+        | HomeActionKind::BankEditSection
+        | HomeActionKind::BankRemoveSection
         | HomeActionKind::BankAddEntry
         | HomeActionKind::BankEditEntry
+        | HomeActionKind::BankRemoveEntry
         | HomeActionKind::BankAddBullet
         | HomeActionKind::BankEditBullet
+        | HomeActionKind::BankRemoveBullet
         | HomeActionKind::BankAddVariant
         | HomeActionKind::BankAddFact
         | HomeActionKind::BankAddSkills
+        | HomeActionKind::BankEditSkillGroup
+        | HomeActionKind::BankRemoveSkillGroup
         | HomeActionKind::BankRemoveSkills
         | HomeActionKind::BankSetSummary
         | HomeActionKind::BankEditContact => Some("/bank".to_owned()),
@@ -2770,6 +3510,245 @@ mod tests {
                     .any(|s| s.kind == SectionKind::Certifications)
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn renames_skills_section_adds_cert_group_creates_custom_template_and_undoes() {
+        let (app, dir, master_id, _edu_id) = seeded_app("flex-templates");
+        let thread = create_thread(&app).unwrap();
+        let skills_sec_id = lock(&app.store)
+            .bank()
+            .unwrap()
+            .unwrap()
+            .1
+            .sections
+            .iter()
+            .find(|s| s.kind == SectionKind::Skills)
+            .unwrap()
+            .id
+            .clone();
+
+        // Build a valid custom Typst template forked from classic-serif (slightly tighter margins).
+        let custom_typ = Template::built_in("classic-serif")
+            .unwrap()
+            .source
+            .replace("margin: 0.5in", "margin: 0.45in");
+
+        let plan = HomeReply {
+            title: "Skills & certs + custom template".into(),
+            reply: "Renamed Skills to Skills & Certifications, added CompTIA Security+, and created a compact template.".into(),
+            actions: vec![
+                HomeAction {
+                    target_id: skills_sec_id.clone(),
+                    title: "SKILLS & CERTIFICATIONS".into(),
+                    ..HomeAction::empty(
+                        HomeActionKind::BankEditSection,
+                        "Rename Skills heading for all future resumes.",
+                    )
+                },
+                HomeAction {
+                    secondary_id: skills_sec_id.clone(),
+                    title: "Certifications".into(),
+                    items: vec!["CompTIA Security+".into()],
+                    ..HomeAction::empty(
+                        HomeActionKind::BankAddSkills,
+                        "Add a dedicated Certifications line in the bank.",
+                    )
+                },
+                HomeAction {
+                    target_id: master_id.clone(),
+                    secondary_id: "$new:1".into(),
+                    op: "set_skills".into(),
+                    items: vec!["CompTIA Security+".into()],
+                    ..HomeAction::empty(
+                        HomeActionKind::MasterSetVisibility,
+                        "Show CompTIA Security+ on your master resume.",
+                    )
+                },
+                HomeAction {
+                    title: "Compact Serif".into(),
+                    secondary_id: "classic-serif".into(),
+                    text: custom_typ,
+                    ..HomeAction::empty(
+                        HomeActionKind::TemplateCreate,
+                        "Create a slightly tighter serif template.",
+                    )
+                },
+                HomeAction {
+                    title: "IT & Security".into(),
+                    subtitle: "$new:3".into(),
+                    secondary_id: master_id.clone(),
+                    number: Some(1),
+                    ..HomeAction::empty(
+                        HomeActionKind::MasterCreate,
+                        "Clone a dedicated IT & Security master using the new template.",
+                    )
+                },
+                // Broken Typst source should be rejected by dry-run validation and moved to skipped.
+                HomeAction {
+                    title: "Broken Template".into(),
+                    secondary_id: "classic-serif".into(),
+                    text: "#let broken = (".into(),
+                    ..HomeAction::empty(
+                        HomeActionKind::TemplateCreate,
+                        "Should fail Typst validation.",
+                    )
+                },
+            ],
+            skipped: vec![],
+            questions: vec![],
+        };
+
+        let view = persist_planned_turn(
+            &app,
+            &thread.id,
+            true,
+            "Rename Skills to Skills & Certifications, add Security+, and make a compact IT & Security version",
+            &[],
+            "codex",
+            "gpt-6-luna",
+            2200,
+            plan,
+        )
+        .unwrap();
+
+        let turn = &view.turns[0];
+        assert_eq!(turn.cards.len(), 5);
+        assert_eq!(turn.skipped.len(), 1);
+        assert!(turn.skipped[0].why.contains("Typst validation"));
+        // Card 4 (master.create) depends on card 3 (template.create) via `$new:3` in `subtitle`.
+        assert_eq!(turn.cards[4].depends_on, vec![turn.cards[3].id.clone()]);
+
+        // Live draft preview renders using the unaccepted custom Typst template!
+        let preview = view.preview.as_ref().expect("draft preview rendered");
+        assert!(preview.draft);
+        assert_eq!(preview.template, "compact-serif");
+        assert!(preview.pages[0].contains("<svg"));
+
+        // Accept all 5 cards atomically.
+        let accepted = accept(&app, &turn.id, vec![]).await.unwrap();
+        assert!(
+            accepted.turns[0]
+                .cards
+                .iter()
+                .all(|c| c.state == HomeActionState::Accepted)
+        );
+        assert!(templates::exists(&app, "compact-serif").unwrap());
+        assert!(templates::resolve_letter_template(&app, "compact-serif").is_ok());
+
+        // Verify both masters resolve and contain the renamed heading + CompTIA Security+.
+        {
+            let store = lock(&app.store);
+            let (_, bank) = store.bank().unwrap().unwrap();
+            let (_, it_master) = store.master("it-security").unwrap().unwrap();
+            assert_eq!(it_master.template, "compact-serif");
+            let resolved = resolve(&bank, &it_master).unwrap();
+            let skills = resolved
+                .sections
+                .iter()
+                .find(|s| s.id == skills_sec_id)
+                .unwrap();
+            assert_eq!(skills.title, "SKILLS & CERTIFICATIONS");
+            assert!(
+                skills
+                    .groups
+                    .iter()
+                    .any(|g| g.label == "Certifications" && g.items.contains(&"CompTIA Security+".to_string()))
+            );
+        }
+
+        // Undo everything -> bank, masters, and custom templates revert completely!
+        let undone = undo(&app, &turn.id, &[]).unwrap();
+        assert!(
+            undone.turns[0]
+                .cards
+                .iter()
+                .all(|c| c.state == HomeActionState::Undone)
+        );
+        assert!(!templates::exists(&app, "compact-serif").unwrap());
+        assert!(lock(&app.store).master("it-security").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_context_reads_referenced_pdf_and_computes_top_gaps() {
+        let (app, dir, master_id, _edu_id) = seeded_app("pdf-and-gaps");
+
+        // Export the master to PDF so we have a real PDF on disk to reference by path.
+        let exported = export::export_master_pdf(&app, &master_id).unwrap();
+
+        // Store a posting whose requirements include a certification and a tool not on the master.
+        {
+            let store = lock(&app.store);
+            let posting = resume_core::Posting {
+                source: None,
+                url: None,
+                method: resume_core::posting::Method::Pasted,
+                title: Some("NOC Monitor".into()),
+                company: Some("eNGINE LLC".into()),
+                location: Some("Remote".into()),
+                salary: None,
+                text: "NOC Monitor requiring CompTIA Security+ and Splunk.".into(),
+                hash: "noc-hash-1".into(),
+            };
+            let posting_id = store.put_posting(&posting).unwrap();
+            let req = Requirements {
+                role: "NOC Monitor".into(),
+                company: "eNGINE LLC".into(),
+                short_role: "noc_monitor".into(),
+                location: "Remote".into(),
+                seniority: resume_core::requirements::Seniority::Entry,
+                skills: vec![resume_core::requirements::Skill {
+                    term: "Splunk".into(),
+                    aliases: vec![],
+                    kind: resume_core::requirements::SkillKind::Tool,
+                    priority: 1,
+                    required: true,
+                    group: None,
+                }],
+                title_terms: vec!["NOC".into()],
+                years_min: None,
+                degree: None,
+                certifications: vec!["CompTIA Security+".into()],
+                knockouts: vec![],
+            };
+            store
+                .put_requirements(&posting_id, &posting.hash, "test-model", &req, 100)
+                .unwrap();
+        }
+
+        let msg = format!(
+            "Why is Security+ missing from this resume? {}",
+            exported.path
+        );
+        let packed = pack_context(&app, &[], &[], &msg).unwrap();
+        assert!(
+            packed.contains("<attached_pdfs>"),
+            "expected <attached_pdfs> in:\n{packed}"
+        );
+        assert!(
+            packed.contains(&exported.file_name),
+            "expected pdf filename in:\n{packed}"
+        );
+        assert!(
+            packed.contains("Jane Q. Doe"),
+            "expected extracted PDF text in:\n{packed}"
+        );
+        assert!(
+            packed.contains("<top_gaps>"),
+            "expected <top_gaps> in:\n{packed}"
+        );
+        assert!(
+            packed.contains("CompTIA Security+ (certification, missing on masters in 1 postings)"),
+            "expected cert gap in:\n{packed}"
+        );
+        assert!(
+            packed.contains("Splunk (tool, missing on masters in 1 postings)"),
+            "expected skill gap in:\n{packed}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

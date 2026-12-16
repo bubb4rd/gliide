@@ -497,10 +497,10 @@ fn ensure_local_settings(store: &Store) -> anyhow::Result<()> {
     let Some(obj) = val.as_object_mut() else {
         return Ok(());
     };
-    let missing_export_dir = match obj.get("exportDir") {
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => false,
-        _ => true,
-    };
+    let missing_export_dir = !matches!(
+        obj.get("exportDir"),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty()
+    );
     if missing_export_dir {
         obj.insert(
             "exportDir".to_owned(),

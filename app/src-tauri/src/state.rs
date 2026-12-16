@@ -246,22 +246,41 @@ impl App {
         self.with_template(&master.template, f)
     }
 
-    /// Runs `f` with the warm renderer of built-in template `name`, making it on first use.
+    /// Runs `f` with the warm renderer of template `name` (built-in or custom), making it on first use.
     pub fn with_template<T>(
         &self,
         name: &str,
         f: impl FnOnce(&mut Renderer) -> Result<T>,
     ) -> Result<T> {
+        // Resolve the template outside the `renderers` lock so we never hold `renderers` while locking `store`.
+        let needs_load = !lock(&self.renderers).contains_key(name);
+        let loaded = if needs_load {
+            Some(crate::templates::resolve_template(self, name)?)
+        } else {
+            None
+        };
         let mut pool = lock(&self.renderers);
         let renderer = match pool.entry(name.to_owned()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let template = Template::built_in(name)
+                let template = loaded
+                    .or_else(|| Template::built_in(name))
                     .ok_or_else(|| PipelineError::UnknownTemplate(name.to_owned()))?;
                 e.insert(Renderer::new(&template, FontOptions::default()))
             }
         };
         f(renderer)
+    }
+
+    /// Evicts cached renderers and rendered master pages for `name` (called when a custom template changes or is
+    /// removed).
+    pub fn invalidate_template(&self, name: &str) {
+        {
+            let mut pool = lock(&self.renderers);
+            pool.remove(name);
+            pool.remove(&format!("{name}/letter"));
+        }
+        lock(&self.pages).clear();
     }
 
     /// Loads the default template's renderer (fonts, template parse) so the first review doesn't wait for it.

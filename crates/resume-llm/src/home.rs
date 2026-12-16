@@ -71,6 +71,33 @@ pub struct HomeMentionSummary {
     pub label: String,
 }
 
+/// Template summary passed into `<templates>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeTemplateSummary {
+    pub id: String,
+    pub name: String,
+    pub custom: bool,
+    pub base_template: Option<String>,
+    pub ats_safe: bool,
+    /// Optional Typst source packed when the user asks to create or customize a template.
+    pub source: Option<String>,
+}
+
+/// Top missing requirement across stored job postings passed into `<top_gaps>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeGapSummary {
+    pub term: String,
+    pub kind: String,
+    pub postings: u32,
+}
+
+/// Extracted text from a local exported resume PDF referenced in the user's message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeAttachedPdf {
+    pub file_name: String,
+    pub text: String,
+}
+
 /// Full input context packed for one Home agent turn.
 #[derive(Clone, Copy, Debug)]
 pub struct HomeInput<'a> {
@@ -78,6 +105,9 @@ pub struct HomeInput<'a> {
     pub today: &'a str,
     pub bank: Option<&'a Bank>,
     pub masters: &'a [HomeMasterSummary<'a>],
+    pub templates: &'a [HomeTemplateSummary],
+    pub top_gaps: &'a [HomeGapSummary],
+    pub attached_pdfs: &'a [HomeAttachedPdf],
     pub applications: &'a [HomeAppSummary],
     pub stories: &'a [HomeStorySummary],
     pub history: &'a [HomeTurnSummary],
@@ -127,11 +157,64 @@ pub fn input(i: &HomeInput<'_>) -> String {
                 for g in &sec.groups {
                     parts.push(format!("{}[{}]", g.id, g.items.join(", ")));
                 }
-                let _ = writeln!(s, "  sec [{}]: {}", sec.id, parts.join("; "));
+                match sec.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                    Some(heading) => {
+                        let _ = writeln!(
+                            s,
+                            "  sec [{}] (heading={heading:?}): {}",
+                            sec.id,
+                            parts.join("; ")
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(s, "  sec [{}]: {}", sec.id, parts.join("; "));
+                    }
+                }
             }
         }
     }
     s.push_str("</masters>\n");
+
+    s.push_str("<templates>\n");
+    if i.templates.is_empty() {
+        s.push_str("none\n");
+    } else {
+        for t in i.templates {
+            let origin = if t.custom { "custom" } else { "built-in" };
+            let _ = write!(s, "[{}] {} ({origin}", t.id, t.name);
+            if let Some(base) = t.base_template.as_deref().filter(|b| !b.is_empty()) {
+                let _ = write!(s, ", base={base}");
+            }
+            if t.ats_safe {
+                s.push_str(", ats-safe");
+            }
+            s.push_str(")\n");
+            if let Some(src) = t.source.as_deref().filter(|src| !src.trim().is_empty()) {
+                let _ = writeln!(s, "```typst\n{}\n```", src.trim());
+            }
+        }
+    }
+    s.push_str("</templates>\n");
+
+    if !i.top_gaps.is_empty() {
+        s.push_str("<top_gaps>\n");
+        for g in i.top_gaps {
+            let _ = writeln!(
+                s,
+                "- {} ({}, missing on masters in {} postings)",
+                g.term, g.kind, g.postings
+            );
+        }
+        s.push_str("</top_gaps>\n");
+    }
+
+    if !i.attached_pdfs.is_empty() {
+        s.push_str("<attached_pdfs>\n");
+        for pdf in i.attached_pdfs {
+            let _ = writeln!(s, "### {}\n{}", pdf.file_name, pdf.text.trim());
+        }
+        s.push_str("</attached_pdfs>\n");
+    }
 
     s.push_str("<applications>\n");
     if i.applications.is_empty() {
@@ -327,20 +410,32 @@ pub struct HomeReply {
 pub enum HomeActionKind {
     #[serde(rename = "bank.add_section")]
     BankAddSection,
+    #[serde(rename = "bank.edit_section")]
+    BankEditSection,
+    #[serde(rename = "bank.remove_section")]
+    BankRemoveSection,
     #[serde(rename = "bank.add_entry")]
     BankAddEntry,
     #[serde(rename = "bank.edit_entry")]
     BankEditEntry,
+    #[serde(rename = "bank.remove_entry")]
+    BankRemoveEntry,
     #[serde(rename = "bank.add_bullet")]
     BankAddBullet,
     #[serde(rename = "bank.edit_bullet")]
     BankEditBullet,
+    #[serde(rename = "bank.remove_bullet")]
+    BankRemoveBullet,
     #[serde(rename = "bank.add_variant")]
     BankAddVariant,
     #[serde(rename = "bank.add_fact")]
     BankAddFact,
     #[serde(rename = "bank.add_skills")]
     BankAddSkills,
+    #[serde(rename = "bank.edit_skill_group")]
+    BankEditSkillGroup,
+    #[serde(rename = "bank.remove_skill_group")]
+    BankRemoveSkillGroup,
     #[serde(rename = "bank.remove_skills")]
     BankRemoveSkills,
     #[serde(rename = "bank.set_summary")]
@@ -349,12 +444,20 @@ pub enum HomeActionKind {
     BankEditContact,
     #[serde(rename = "master.create")]
     MasterCreate,
+    #[serde(rename = "master.delete")]
+    MasterDelete,
     #[serde(rename = "master.set_visibility")]
     MasterSetVisibility,
     #[serde(rename = "master.set_options")]
     MasterSetOptions,
     #[serde(rename = "master.export_pdf")]
     MasterExportPdf,
+    #[serde(rename = "template.create")]
+    TemplateCreate,
+    #[serde(rename = "template.edit")]
+    TemplateEdit,
+    #[serde(rename = "template.delete")]
+    TemplateDelete,
     #[serde(rename = "job.add")]
     JobAdd,
     #[serde(rename = "app.update")]
@@ -617,6 +720,23 @@ mod tests {
             today: "2026-12-14 (Monday), -06:00",
             bank: Some(&bank),
             masters: &masters,
+            templates: &[HomeTemplateSummary {
+                id: "classic-serif".into(),
+                name: "Classic serif".into(),
+                custom: false,
+                base_template: None,
+                ats_safe: true,
+                source: None,
+            }],
+            top_gaps: &[HomeGapSummary {
+                term: "CompTIA Security+".into(),
+                kind: "certification".into(),
+                postings: 4,
+            }],
+            attached_pdfs: &[HomeAttachedPdf {
+                file_name: "engine_noc_resume.pdf".into(),
+                text: "Jane Q. Doe\nSKILLS\nLanguages: Rust".into(),
+            }],
             applications: &apps,
             stories: &stories,
             history: &history,
@@ -628,6 +748,12 @@ mod tests {
             "<today>\n2026-12-14 (Monday), -06:00\n</today>",
             "Name: Jane Q. Doe",
             "<masters>",
+            "<templates>",
+            "[classic-serif] Classic serif (built-in, ats-safe)",
+            "<top_gaps>",
+            "CompTIA Security+ (certification, missing on masters in 4 postings)",
+            "<attached_pdfs>",
+            "### engine_noc_resume.pdf",
             "[app-1] Stripe | Software Engineer | interviewing | next: technical 2026-12-16",
             "[story-1] Zero-downtime migration | entry=acme | themes=scale",
             "user: List my resumes",
@@ -654,6 +780,9 @@ mod tests {
             today: "2026-12-14 (Monday), -06:00",
             bank: Some(&bank),
             masters: &masters,
+            templates: &[],
+            top_gaps: &[],
+            attached_pdfs: &[],
             applications: &[],
             stories: &[],
             history: &[],
