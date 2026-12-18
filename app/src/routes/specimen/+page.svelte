@@ -106,6 +106,7 @@
     exit,
     WorkingRing,
     WhatsNew,
+    WindowControls,
     type TableColumn,
     type TableSort,
   } from "$lib/ui";
@@ -114,6 +115,8 @@
   import { FITS, LOGO, MCLEAN, OVER, PLANO, RIVERWOODS, WIDE_LOGO } from "./sample";
   import BenchOverview from "../settings/BenchOverview.svelte";
   import { benchSample } from "./bench";
+
+  let wcMaximized = $state(false);
 
   // ── ActionCard specimen: every state, interactive accept / reject / tweak / undo ──
   let demoCards = $state<HomeActionCard[]>([
@@ -1174,7 +1177,7 @@
         </aside>
 
         <div class="frame__main">
-          <Toolbar>
+          <Toolbar chrome={false}>
             {#snippet crumbs()}
               <a href="#review">Applications</a><Icon icon={ChevronRight} size={14} weight="medium" /><b>Globex</b>
               <Menu bind:value={menuValue} options={statuses} label="Status" variant="ghost" size="sm">
@@ -2458,7 +2461,7 @@
         lies over it unpainted and without its crumb; scroll the sample and it takes its paper and hairline back.
       </p>
       <div class="backdrop-frame">
-        <Toolbar over clear={!backdropScrolled}>
+        <Toolbar chrome={false} over clear={!backdropScrolled}>
           {#snippet crumbs()}{/snippet}
           <Button icon={FileUp} kbd="I">Import resume</Button>
           <Button variant="primary" icon={ClipboardPaste} kbd="V">Paste from clipboard</Button>
@@ -2770,10 +2773,46 @@
     <section class="section">
       <h2 class="title">Toolbar, nav, key footer</h2>
       <Card>
-        <Toolbar>
+        <Toolbar chrome={false}>
           {#snippet crumbs()}<a href="#review">Applications</a>{/snippet}
           <Button icon={ExternalLink}>Open applications.csv</Button>
+          <Button variant="primary" icon={ClipboardPaste} kbd="V">Paste from clipboard</Button>
+          <hr />
+          <WindowControls
+            maximized={wcMaximized}
+            onminimize={() => toast("Minimize window")}
+            ontogglemaximize={() => (wcMaximized = !wcMaximized)}
+            onclose={() => toast("Close window")}
+          />
         </Toolbar>
+        <div class="wc-states">
+          <div class="wc-state">
+            <span class="meta">Default (unmaximized)</span>
+            <WindowControls
+              onminimize={() => toast("Minimize window")}
+              ontogglemaximize={() => toast("Maximize window")}
+              onclose={() => toast("Close window")}
+            />
+          </div>
+          <div class="wc-state">
+            <span class="meta">Maximized (restore)</span>
+            <WindowControls
+              maximized
+              onminimize={() => toast("Minimize window")}
+              ontogglemaximize={() => toast("Restore window")}
+              onclose={() => toast("Close window")}
+            />
+          </div>
+          <div class="wc-state wc-state--picture">
+            <span class="meta">Surface tray (over picture)</span>
+            <WindowControls
+              surface
+              onminimize={() => toast("Minimize window")}
+              ontogglemaximize={() => toast("Maximize window")}
+              onclose={() => toast("Close window")}
+            />
+          </div>
+        </div>
         <div class="chrome">
           <div class="nav-sample">
             <Nav label="Nav states (specimen)">
@@ -3352,5 +3391,22 @@
     display: grid;
     gap: var(--space-3);
     max-width: var(--column-max);
+  }
+  .wc-states {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    box-shadow: inset 0 -1px 0 var(--line);
+  }
+  .wc-state {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .wc-state--picture {
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-md);
+    background: var(--desk);
   }
 </style>
