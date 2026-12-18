@@ -40,7 +40,7 @@
     type WhatsNew as Release,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
-  import { fmtKbd, isMac, isWindows } from "$lib/platform";
+  import { fmtKbd, isMac } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { benchmark } from "$lib/stores/benchmark.svelte";
   import { feed } from "$lib/stores/feed.svelte";
@@ -285,7 +285,7 @@
     <aside class={["sidebar", shell.sidebarOpen && "sidebar--open"]} aria-label="Sidebar">
       <div class="sidebar__top" data-tauri-drag-region={isMac ? "" : undefined}></div>
 
-      <div class="sidebar__tools" data-tauri-drag-region={isWindows && !shell.compact ? "deep" : undefined}>
+      <div class="sidebar__tools" data-tauri-drag-region={shell.windowsChrome && !shell.compact ? "deep" : undefined}>
         <button
           type="button"
           class="search-trigger"

@@ -11,7 +11,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
-  import { isMac, isWindows } from "$lib/platform";
+  import { isMac } from "$lib/platform";
   import { shell } from "$lib/stores/shell.svelte";
   import Button from "./Button.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -44,7 +44,7 @@
     over && "toolbar--over",
     clear && "toolbar--clear",
   ]}
-  data-tauri-drag-region={chrome && (isMac || isWindows) ? "deep" : undefined}
+  data-tauri-drag-region={chrome && (isMac || shell.windowsChrome) ? "deep" : undefined}
 >
   {#if shell.compact && !shell.bare}
     <Button
@@ -58,7 +58,7 @@
   {/if}
   <div class="crumbs">{@render crumbs()}</div>
   <div class="trailing">{@render children?.()}</div>
-  {#if chrome && isWindows}
+  {#if chrome && shell.windowsChrome}
     <span class="wc-sep" aria-hidden="true"></span>
     <WindowControls
       maximized={shell.maximized}

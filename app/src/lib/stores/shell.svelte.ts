@@ -6,10 +6,9 @@ import { isWindows } from "$lib/platform";
 
 const COMPACT = "(max-width: 959px)";
 
-function tauriWindow() {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return null;
-  return getCurrentWindow();
-}
+// Browser previews on Windows have their own title bar and no Tauri window.
+const captionWindow =
+  isWindows && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
 
 /** Settings' panes, in the rail's order. */
 export type SettingsPane =
@@ -26,6 +25,7 @@ export type SettingsPane =
   | "about";
 
 class Shell {
+  readonly windowsChrome = captionWindow !== null;
   /** The window is narrower than 960px: the sidebar is a sheet. */
   compact = $state(false);
   /** The sidebar sheet is showing (compact only). */
@@ -47,18 +47,16 @@ class Shell {
       this.compact = e.matches;
       this.sidebarOpen = false;
     });
-    if (isWindows) {
-      const win = tauriWindow();
-      if (win) {
-        const sync = () => {
-          void win
-            .isMaximized()
-            .then((m) => (this.maximized = m))
-            .catch(() => {});
-        };
-        sync();
-        void win.onResized(sync).catch(() => {});
-      }
+    const win = captionWindow;
+    if (win) {
+      const sync = () => {
+        void win
+          .isMaximized()
+          .then((m) => (this.maximized = m))
+          .catch(() => {});
+      };
+      sync();
+      void win.onResized(sync).catch(() => {});
     }
   }
 
@@ -74,13 +72,13 @@ class Shell {
   }
 
   minimizeWindow() {
-    void tauriWindow()
+    void captionWindow
       ?.minimize()
       .catch(() => {});
   }
 
   toggleMaximizeWindow() {
-    const win = tauriWindow();
+    const win = captionWindow;
     if (!win) return;
     void win
       .toggleMaximize()
@@ -90,7 +88,7 @@ class Shell {
   }
 
   closeWindow() {
-    void tauriWindow()
+    void captionWindow
       ?.close()
       .catch(() => {});
   }
