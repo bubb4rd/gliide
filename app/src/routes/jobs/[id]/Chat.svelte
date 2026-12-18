@@ -151,6 +151,8 @@
     line: "Line",
     cut: "Cut bullet",
     include: "From bank",
+    "swap-entry": "Swap entry",
+    exclude: "Leave out",
     summary: "Summary",
   } as const;
   const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });

@@ -12,7 +12,7 @@
         "additionalProperties": false,
         "required": ["kind", "id", "text", "why"],
         "properties": {
-          "kind": { "enum": ["line", "summary", "bullet", "skill", "cut", "remove_skill", "include"] },
+          "kind": { "enum": ["line", "summary", "bullet", "skill", "cut", "remove_skill", "include", "swap_entry", "exclude"] },
           "id": { "type": "string", "maxLength": 60 },
           "text": { "type": "string", "maxLength": 320 },
           "why": { "type": "string", "maxLength": 100 }

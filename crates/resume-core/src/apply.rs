@@ -496,7 +496,7 @@ fn touch(g: &mut Group) {
 }
 
 /// Bank entry `be` as shown for this posting: the bullets named (all when none are), each `new` and `changed`.
-fn shown_entry(be: &BankEntry, bullets: &[String], key: &str) -> Result<Entry, ApplyError> {
+pub(crate) fn shown_entry(be: &BankEntry, bullets: &[String], key: &str) -> Result<Entry, ApplyError> {
     let picked: Vec<&BankBullet> = if bullets.is_empty() {
         be.bullets.iter().collect()
     } else {

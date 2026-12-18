@@ -1036,7 +1036,12 @@ fn place(
             )
         };
         let placed: std::result::Result<(CustomEdit, Option<String>, String), String> = (|| {
-            if text.is_empty() && !matches!(e.kind, EditKind::Cut | EditKind::Include) {
+            if text.is_empty()
+                && !matches!(
+                    e.kind,
+                    EditKind::Cut | EditKind::Include | EditKind::Exclude
+                )
+            {
                 return Err(unplaced());
             }
             match e.kind {
@@ -1203,6 +1208,78 @@ fn place(
                         },
                         None,
                         format!("include:{id}"),
+                    ))
+                }
+                EditKind::SwapEntry => {
+                    entry_section(base, &id).ok_or_else(unplaced)?;
+                    if entry_section(now, &id).is_none() {
+                        return Err(format!("{id} isn't currently on the resume"));
+                    }
+                    let (in_id, bullet_list) = match text.split_once(':') {
+                        Some((e, bs)) => (e.trim(), bs.trim()),
+                        None => (text.as_str(), ""),
+                    };
+                    if in_id.is_empty() {
+                        return Err(unplaced());
+                    }
+                    if !anywhere && !scoped(&id) && !scoped(in_id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    if entry_section(now, in_id).is_some() {
+                        return Err(format!("{in_id} is already on the resume"));
+                    }
+                    let Some(bank) = bank else {
+                        return Err(unplaced());
+                    };
+                    let Some(be) = entry_of(bank, in_id) else {
+                        return Err(format!("{in_id} isn't in your experience bank"));
+                    };
+                    let bullets: Vec<String> = if bullet_list.is_empty() {
+                        Vec::new()
+                    } else {
+                        bullet_list
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && be.bullets.iter().any(|b| b.id == *s))
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                    let out_name = base
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.entries)
+                        .find(|en| en.id == id)
+                        .map(|en| en.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    Ok((
+                        CustomEdit::SwapEntry {
+                            out: id.clone(),
+                            entry: in_id.to_owned(),
+                            bullets,
+                        },
+                        Some(out_name),
+                        format!("swap:{id}"),
+                    ))
+                }
+                EditKind::Exclude => {
+                    entry_section(base, &id).ok_or_else(unplaced)?;
+                    if !scoped(&id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    if entry_section(now, &id).is_none() {
+                        return Err(format!("{id} isn't currently on the resume"));
+                    }
+                    let out_name = base
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.entries)
+                        .find(|en| en.id == id)
+                        .map(|en| en.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    Ok((
+                        CustomEdit::Exclude { entry: id.clone() },
+                        Some(out_name),
+                        format!("exclude:{id}"),
                     ))
                 }
             }
@@ -1485,6 +1562,45 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
                 .find(|s| s.entries.iter().any(|e| e.id == entry))
                 .ok_or_else(|| AppError::missing("This entry isn't in your experience bank"))?;
             (Op::Include { entry, bullets }, String::new(), sec.id.clone())
+        }
+        CustomEdit::SwapEntry {
+            out,
+            entry,
+            bullets,
+        } => {
+            let out_name = r
+                .base
+                .sections
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|e| e.id == out)
+                .map(|e| e.name.clone())
+                .ok_or_else(|| AppError::missing("This entry isn't on the master"))?;
+            if entry_of(&r.bank, &entry).is_none() {
+                return Err(AppError::missing("This entry isn't in your experience bank"));
+            }
+            (
+                Op::SwapEntry {
+                    out,
+                    entry,
+                    bullets,
+                },
+                out_name,
+                "bank".to_owned(),
+            )
+        }
+        CustomEdit::Exclude { entry } => {
+            let section = entry_section(&r.base, &entry)
+                .ok_or_else(|| AppError::missing("This entry isn't on the master"))?;
+            let out_name = r
+                .base
+                .sections
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|e| e.id == entry)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| entry.clone());
+            (Op::Exclude { entry }, out_name, section)
         }
         CustomEdit::Summary { text } => {
             let (before, section) = summary_of(&r.base);
@@ -2006,6 +2122,61 @@ mod tests {
         );
         assert!(p.proposals[0].was.is_some());
         assert_eq!(p.proposals[1].was.as_deref(), Some("Rust"));
+    }
+
+    #[test]
+    fn place_supports_swap_entry_and_exclude() {
+        let v1: Resume =
+            serde_json::from_str(include_str!("../../../fixtures/banks/jane-doe.v1.json")).unwrap();
+        let mut migrated = resume_core::migrate_v1(&v1);
+        let chiron_id = resume_core::bank_ops::add_entry_full(
+            &mut migrated.bank,
+            "projects",
+            resume_core::bank_ops::EntryDraft {
+                name: "Chiron".into(),
+                subtitle: "C#, .NET 10".into(),
+                dates: "2026".into(),
+                bullets: vec![
+                    resume_core::bank_ops::BulletDraft {
+                        text: "Built a C# aim trainer".into(),
+                        skills: vec!["C#".into()],
+                    },
+                    resume_core::bank_ops::BulletDraft {
+                        text: "Stored history in SQLite".into(),
+                        skills: vec!["SQLite".into()],
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b1 = format!("{chiron_id}.1");
+        let base = resolve(&migrated.bank, &migrated.master).unwrap();
+        let edits = vec![
+            edit(EditKind::SwapEntry, "tidepool", &format!("{chiron_id}:{b1}")),
+            edit(EditKind::Exclude, "library", ""),
+        ];
+        let p = place(&base, &base, Some(&migrated.bank), &[], edits, maker());
+        assert_eq!(p.skipped, vec![]);
+        let placed_edits: Vec<_> = p.proposals.iter().map(|p| p.edit.clone()).collect();
+        assert_eq!(
+            placed_edits,
+            [
+                CustomEdit::SwapEntry {
+                    out: "tidepool".into(),
+                    entry: chiron_id,
+                    bullets: vec![b1],
+                },
+                CustomEdit::Exclude {
+                    entry: "library".into(),
+                },
+            ]
+        );
+        assert_eq!(p.proposals[0].was.as_deref(), Some("Tidepool"));
+        assert_eq!(
+            p.proposals[1].was.as_deref(),
+            Some("Springfield Public Library")
+        );
     }
 
     #[test]

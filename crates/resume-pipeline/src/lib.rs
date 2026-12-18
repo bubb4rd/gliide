@@ -25,7 +25,7 @@ use resume_render::{FontOptions, RenderError, Renderer, Template};
 pub use resume_file::{ResumeFile, ResumeSource, read_resume};
 
 /// Bank entries outside the master Suggest sees in bank-aware mode (ARCHITECTURE.md §2).
-pub const CANDIDATES: usize = 5;
+pub const CANDIDATES: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
