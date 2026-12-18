@@ -61,6 +61,7 @@ export { default as Toolbar } from "./Toolbar.svelte";
 export { default as Tooltip } from "./Tooltip.svelte";
 export { default as Tooltips } from "./Tooltips.svelte";
 export { default as WhatsNew } from "./WhatsNew.svelte";
+export { default as WindowControls } from "./WindowControls.svelte";
 export { default as WorkingRing } from "./WorkingRing.svelte";
 export {
   tip,

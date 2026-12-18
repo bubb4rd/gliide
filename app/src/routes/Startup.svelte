@@ -97,7 +97,7 @@
   $effect(() => bindKeys({ Enter: () => void (working ? undefined : newer ? updateNow() : tryAgain()) }));
 </script>
 
-<Toolbar over clear>
+<Toolbar over clear controlsSurface={!shell.compact}>
   {#snippet crumbs()}{/snippet}
 </Toolbar>
 

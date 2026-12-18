@@ -285,7 +285,7 @@
     <aside class={["sidebar", shell.sidebarOpen && "sidebar--open"]} aria-label="Sidebar">
       <div class="sidebar__top" data-tauri-drag-region={isMac ? "" : undefined}></div>
 
-      <div class="sidebar__tools">
+      <div class="sidebar__tools" data-tauri-drag-region={shell.windowsChrome && !shell.compact ? "deep" : undefined}>
         <button
           type="button"
           class="search-trigger"
@@ -507,6 +507,15 @@
   }
   :global(html[data-platform="macos"]) .sidebar__top {
     display: block;
+  }
+  /* Windows frameless chrome: the sidebar's top 52px matches the toolbar height and drags the window. */
+  :global(html[data-platform="windows"]) .sidebar {
+    padding-top: 0;
+  }
+  :global(html[data-platform="windows"]) .sidebar__tools {
+    height: var(--toolbar-height);
+    margin-inline: calc(-1 * var(--space-3));
+    padding-inline: var(--space-3);
   }
   .sidebar__tools {
     display: flex;
