@@ -1095,3 +1095,158 @@ fn candidates_rank_by_requirement_overlap() {
     let m = migrate_v1(&serde_json::from_str(V1).unwrap());
     assert!(bank_candidates(&m.bank, &m.master, &req(), 5).is_empty());
 }
+
+#[test]
+fn candidates_prioritize_missing_requirements_over_already_covered() {
+    let (mut bank, master) = setup();
+    // Master already has Rust, TypeScript, React, SQL. Add two unshown projects:
+    // `redundant` repeats skills already on the master; `chiron` adds missing required skills (C#, .NET).
+    let projects = bank
+        .sections
+        .iter_mut()
+        .find(|s| s.id == "projects")
+        .unwrap();
+    projects.entries.push(BankEntry {
+        id: "redundant".into(),
+        name: "Redundant Web App".into(),
+        url: String::new(),
+        place: String::new(),
+        dates: "2026".into(),
+        subtitle: "Rust, TypeScript, React, SQL".into(),
+        tags: vec!["swe".into()],
+        notes: vec![],
+        bullets: vec![BankBullet {
+            id: "redundant.1".into(),
+            text: "Built a Rust, TypeScript, React, and SQL web app".into(),
+            variants: vec![],
+            skills: vec!["Rust".into(), "TypeScript".into(), "React".into()],
+        }],
+        facts: vec![],
+        start: None,
+        end: None,
+    });
+    projects.entries.push(BankEntry {
+        id: "chiron".into(),
+        name: "Chiron".into(),
+        url: String::new(),
+        place: String::new(),
+        dates: "2026".into(),
+        subtitle: "C#, .NET 10, Unity 6".into(),
+        tags: vec!["swe".into()],
+        notes: vec![],
+        bullets: vec![BankBullet {
+            id: "chiron.1".into(),
+            text: "Built a C# and .NET 10 PC aim trainer with structured drills".into(),
+            variants: vec![],
+            skills: vec!["C#".into(), ".NET".into()],
+        }],
+        facts: vec![],
+        start: None,
+        end: None,
+    });
+
+    let mut req: serde_json::Value = serde_json::from_value(serde_json::to_value(req()).unwrap()).unwrap();
+    req["skills"].as_array_mut().unwrap().push(serde_json::json!({
+        "term": "C#", "aliases": [], "kind": "hard", "priority": 1, "required": true, "group": null
+    }));
+    req["skills"].as_array_mut().unwrap().push(serde_json::json!({
+        "term": ".NET", "aliases": [".NET 10", ".Net Core"], "kind": "tool", "priority": 1, "required": true, "group": null
+    }));
+    let req: Requirements = serde_json::from_value(req).unwrap();
+
+    let cands = bank_candidates(&bank, &master, &req, 5);
+    let chiron_pos = cands.iter().position(|id| id == "chiron").expect("chiron");
+    let redundant_pos = cands
+        .iter()
+        .position(|id| id == "redundant")
+        .expect("redundant");
+    assert!(
+        chiron_pos < redundant_pos,
+        "missing-skill entry should outrank redundant one: {cands:?}"
+    );
+}
+
+#[test]
+fn auto_bank_swaps_proposes_best_missing_project_sized_to_slot() {
+    let (mut bank, master) = setup();
+    let projects = bank
+        .sections
+        .iter_mut()
+        .find(|s| s.id == "projects")
+        .unwrap();
+    // 4-bullet unshown project covering missing required C# and .NET skills.
+    projects.entries.push(BankEntry {
+        id: "chiron".into(),
+        name: "Chiron".into(),
+        url: String::new(),
+        place: String::new(),
+        dates: "2026".into(),
+        subtitle: "C#, .NET 10, Unity 6, SQLite".into(),
+        tags: vec!["swe".into()],
+        notes: vec![],
+        bullets: vec![
+            BankBullet {
+                id: "chiron.1".into(),
+                text: "Built a C# and .NET 10 PC aim trainer with eight structured drills".into(),
+                variants: vec![],
+                skills: vec!["C#".into(), ".NET".into()],
+            },
+            BankBullet {
+                id: "chiron.2".into(),
+                text: "Persisted run history and personal bests locally in SQLite".into(),
+                variants: vec![],
+                skills: vec!["SQLite".into()],
+            },
+            BankBullet {
+                id: "chiron.3".into(),
+                text: "Designed a custom dark theme palette with high-contrast HUD widgets".into(),
+                variants: vec![],
+                skills: vec![],
+            },
+            BankBullet {
+                id: "chiron.4".into(),
+                text: "Added deterministic replay playback and angular-error telemetry".into(),
+                variants: vec![],
+                skills: vec![],
+            },
+        ],
+        facts: vec![],
+        start: None,
+        end: None,
+    });
+
+    let mut req: serde_json::Value = serde_json::from_value(serde_json::to_value(req()).unwrap()).unwrap();
+    req["skills"].as_array_mut().unwrap().push(serde_json::json!({
+        "term": "C#", "aliases": [], "kind": "hard", "priority": 1, "required": true, "group": null
+    }));
+    req["skills"].as_array_mut().unwrap().push(serde_json::json!({
+        "term": ".NET", "aliases": [".NET 10"], "kind": "tool", "priority": 1, "required": true, "group": null
+    }));
+    let req: Requirements = serde_json::from_value(req).unwrap();
+
+    // Even when Suggest proposes no bank edits at all, BankAware mode auto-swaps Chiron in for Tidepool.
+    let s = base();
+    let cs = changes_of(&s, &bank, &master, &req, Mode::BankAware);
+    let swap = cs
+        .iter()
+        .find(|c| matches!(&c.op, Op::SwapEntry { entry, .. } if entry == "chiron"))
+        .expect("auto swap for chiron");
+    assert_eq!(swap.priority, 1);
+    assert_eq!(swap.section, "bank");
+    match &swap.op {
+        Op::SwapEntry {
+            out,
+            entry,
+            bullets,
+        } => {
+            assert_eq!(out, "tidepool");
+            assert_eq!(entry, "chiron");
+            // Tidepool has 2 bullets on the master, so 4-bullet Chiron is pre-sized to 2 bullets including chiron.1.
+            assert_eq!(bullets.len(), 2, "{bullets:?}");
+            assert!(bullets.contains(&"chiron.1".to_owned()), "{bullets:?}");
+        }
+        _ => unreachable!(),
+    }
+    // MasterOnly never auto-swaps.
+    assert!(changes_of(&s, &bank, &master, &req, Mode::MasterOnly).is_empty());
+}

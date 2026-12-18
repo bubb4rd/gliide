@@ -1694,6 +1694,14 @@ pub enum CustomEdit {
     Cut { bullet: String },
     /// A bank entry (e.g. certification or project) included for this posting.
     Include { entry: String, bullets: Vec<String> },
+    /// A shown entry replaced in place by an unshown bank entry for this posting.
+    SwapEntry {
+        out: String,
+        entry: String,
+        bullets: Vec<String>,
+    },
+    /// A shown entry hidden for this posting.
+    Exclude { entry: String },
     /// The summary line.
     Summary { text: String },
 }

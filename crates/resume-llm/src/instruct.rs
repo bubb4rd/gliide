@@ -75,14 +75,41 @@ pub fn input(i: &InstructInput<'_>) -> String {
         .flat_map(|sec| &sec.entries)
         .map(|e| e.id.as_str())
         .collect();
-    let unshown: Vec<String> = i
+    let missing_terms: Vec<&str> = i
+        .terms
+        .iter()
+        .filter(|(_, on)| !*on)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    let mut ranked_unshown: Vec<(usize, String)> = i
         .bank
         .sections
         .iter()
         .flat_map(|sec| &sec.entries)
         .filter(|e| !e.name.trim().is_empty() && !shown.contains(e.id.as_str()))
+        .map(|e| {
+            let mut text = format!("{}\n{}\n", e.name, e.subtitle);
+            for b in &e.bullets {
+                text.push_str(&b.text);
+                text.push('\n');
+                for sk in &b.skills {
+                    text.push_str(sk);
+                    text.push(' ');
+                }
+            }
+            let page = Page::of_text(&text);
+            let hits = missing_terms
+                .iter()
+                .filter(|t| find_literal(&page, t, &[]).is_some())
+                .count();
+            (hits, e.id.clone())
+        })
+        .collect();
+    ranked_unshown.sort_by(|a, b| b.0.cmp(&a.0));
+    let unshown: Vec<String> = ranked_unshown
+        .into_iter()
         .take(12)
-        .map(|e| e.id.clone())
+        .map(|(_, id)| id)
         .collect();
     if !unshown.is_empty() {
         let mut bank_text = String::new();
@@ -154,6 +181,8 @@ pub enum EditKind {
     Cut,
     RemoveSkill,
     Include,
+    SwapEntry,
+    Exclude,
 }
 
 /// A part of the instruction left undone, and why.
@@ -302,7 +331,9 @@ mod tests {
                 { "kind": "line", "id": "acme.1", "text": "Built a Rust service", "why": "Backend" },
                 { "kind": "summary", "id": "", "text": "Software engineer", "why": "Title" },
                 { "kind": "bullet", "id": "acme", "text": "Wrote SQL", "why": "Databases" },
-                { "kind": "skill", "id": "languages", "text": "SQL", "why": "Databases" }
+                { "kind": "skill", "id": "languages", "text": "SQL", "why": "Databases" },
+                { "kind": "swap_entry", "id": "tidepool", "text": "chiron:chiron.1,chiron.2", "why": "Adds C# and .NET" },
+                { "kind": "exclude", "id": "library", "text": "", "why": "Frees space" }
             ],
             "skipped": [
                 { "what": "distributed systems", "why": "Nothing in your bank backs it", "term": "" },
@@ -318,7 +349,9 @@ mod tests {
                 EditKind::Line,
                 EditKind::Summary,
                 EditKind::Bullet,
-                EditKind::Skill
+                EditKind::Skill,
+                EditKind::SwapEntry,
+                EditKind::Exclude,
             ]
         );
         let terms: Vec<_> = r.skipped.iter().map(|s| s.term.as_str()).collect();

@@ -427,3 +427,148 @@ fn recorded_suggestions_fit_one_page() {
     }
     assert!(seen > 0);
 }
+
+#[test]
+fn swap_entry_survives_overflowing_summary_and_auto_trims_bullets() {
+    use resume_core::bank::{BankBullet, BankEntry};
+
+    let (mut bank, mut master) = fixture();
+    // Pad Jane Doe's resume so it sits tightly at 1 full page (adding a summary or an extra 4-bullet project overflows).
+    let pad = "Designed and maintained production services with automated telemetry, rollback checks, and integration tests across distributed teams";
+    {
+        let mut r = Renderer::new(&Template::classic_serif(), FontOptions::default());
+        for i in 10..40 {
+            let id = format!("acme.{i}");
+            bank.sections[0].entries[0].bullets.push(BankBullet {
+                id: id.clone(),
+                text: format!("{pad} (#{i})."),
+                variants: vec![],
+                skills: vec![],
+            });
+            master.sections[0].entries[0]
+                .bullets
+                .push(resume_core::master::MasterBullet { id, variant: None });
+            let resolved = resolve(&bank, &master).unwrap();
+            let pages = r
+                .render(&serde_json::to_string(&resolved).unwrap(), false)
+                .unwrap()
+                .metrics
+                .pages;
+            if pages > 1 {
+                bank.sections[0].entries[0].bullets.pop();
+                master.sections[0].entries[0].bullets.pop();
+                break;
+            }
+        }
+    }
+
+    // Add a 4-bullet unshown project `chiron` with C# and .NET (required missing skills).
+    let projects = bank
+        .sections
+        .iter_mut()
+        .find(|s| s.id == "projects")
+        .unwrap();
+    projects.entries.push(BankEntry {
+        id: "chiron".into(),
+        name: "Chiron".into(),
+        url: String::new(),
+        place: String::new(),
+        dates: "2026 – Present".into(),
+        subtitle: "C#, .NET 10, Unity 6, SQLite".into(),
+        tags: vec!["swe".into()],
+        notes: vec![],
+        bullets: vec![
+            BankBullet {
+                id: "chiron.1".into(),
+                text: "Built a C# and .NET 10 controller-first PC aim trainer with eight structured drills and real-time scoring".into(),
+                variants: vec![],
+                skills: vec!["C#".into(), ".NET".into()],
+            },
+            BankBullet {
+                id: "chiron.2".into(),
+                text: "Engineered deterministic replay playback and SQLite run-history persistence with personal best tracking".into(),
+                variants: vec![],
+                skills: vec!["SQLite".into()],
+            },
+            BankBullet {
+                id: "chiron.3".into(),
+                text: "Implemented configurable crosshair presets, audio feedback, haptic rumble, and adaptive trigger curves across controllers".into(),
+                variants: vec![],
+                skills: vec![],
+            },
+            BankBullet {
+                id: "chiron.4".into(),
+                text: "Created six practice environments with graphics presets, upscaler toggles, onboarding flows, and a sensitivity finder".into(),
+                variants: vec![],
+                skills: vec![],
+            },
+        ],
+        facts: vec![],
+        start: None,
+        end: None,
+    });
+
+    let mut req_val: serde_json::Value = serde_json::from_str(REQ).unwrap();
+    req_val["skills"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "term": "C#", "aliases": [], "kind": "hard", "priority": 1, "required": true, "group": null
+        }));
+    req_val["skills"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "term": ".NET", "aliases": [".NET 10"], "kind": "tool", "priority": 1, "required": true, "group": null
+        }));
+    let req: Requirements = serde_json::from_value(req_val).unwrap();
+
+    // Both an overflowing Summary AND an all-4-bullets SwapEntry are proposed (reproducing Frame 6).
+    let summary = Change {
+        section: "summary".into(),
+        ..change(
+            Op::Summary {
+                text: "Full-stack software engineer experienced with Rust, TypeScript, React, C#, .NET, and SQLite building desktop and web systems.".into(),
+            },
+            2,
+        )
+    };
+    let swap = Change {
+        section: "bank".into(),
+        ..change(
+            Op::SwapEntry {
+                out: "tidepool".into(),
+                entry: "chiron".into(),
+                bullets: Vec::new(), // all 4 bullets — taller than 2-bullet Tidepool
+            },
+            1,
+        )
+    };
+    let changes = [summary, swap];
+    let mut r = Renderer::new(&Template::classic_serif(), FontOptions::default());
+    let t = tailor(&bank, &master, &req, &changes, &Draft::default(), &mut r, TODAY).unwrap();
+
+    assert_eq!(t.rendered.metrics.pages, 1, "must fit on 1 page");
+    assert_eq!(
+        t.states[&changes[1].key],
+        State::In,
+        "Chiron swap must survive overflowing summary and auto-trim to fit: {:?}",
+        t.states
+    );
+    let text = resume_text(&t.resume);
+    assert!(text.contains("Chiron") && text.contains("C#"), "{text}");
+    assert!(!text.contains("Tidepool"), "{text}");
+    assert!(
+        t.projected.total > t.now.total,
+        "projected {} should beat now {}",
+        t.projected.total,
+        t.now.total
+    );
+    assert!(
+        t.ceiling.total >= t.projected.total,
+        "ceiling {} should be at least projected {}",
+        t.ceiling.total,
+        t.projected.total
+    );
+    assert!(t.compiles.fit <= 1 + 2 * MAX_ROUNDS);
+}

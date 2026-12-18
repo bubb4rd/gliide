@@ -14,16 +14,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::apply::{
-    appended, bank_bullet, bank_entry, bank_fact, find_phrase, note_ref, position_ci, summary_text,
-    swap_phrase,
+    appended, bank_bullet, bank_entry, bank_fact, find_phrase, note_ref, position_ci, shown_entry,
+    summary_text, swap_phrase,
 };
 use crate::bank::{Bank, SectionKind};
+use crate::candidates::best_bullets;
 use crate::change::{self, Change, Draft, Mode, Op, Origin};
 use crate::master::Master;
 use crate::matcher::{self, Page};
 use crate::requirements::Requirements;
 use crate::resolve::resolve;
 use crate::resume::{Group, Resume};
+use crate::score::{PageFacts, score};
 use crate::suggestions::{BankOp, BulletOp, Have, KeywordOp, SkillOp, Suggestions};
 use crate::validate::{Grounding, same_text, stale, swap_warning};
 
@@ -57,6 +59,7 @@ pub fn changes_of(
     cx.skills(&mut out);
     if mode == Mode::BankAware {
         cx.bank_edits(&mut out);
+        cx.auto_bank_swaps(&mut out, &resume);
     }
     cx.order(&mut out, mode);
     cx.summary(&mut out, &resume);
@@ -663,16 +666,239 @@ impl Cx<'_> {
                     )
                 }
             };
+            let priority = self.bank_priority(&e.skills);
             let mut c = Change::new(
                 op,
                 Origin::Suggested,
                 before,
                 e.skills.clone(),
                 e.why.clone(),
-                3,
+                priority,
                 "bank".into(),
             );
             c.flags = flags;
+            out.push(c);
+        }
+    }
+
+    /// Priority (1–3) of a bank edit from the requirement skills or certifications it adds.
+    fn bank_priority(&self, skills: &[String]) -> u8 {
+        let mut best = 3u8;
+        for s in skills {
+            let k = matcher::key(s);
+            if self
+                .req
+                .certifications
+                .iter()
+                .any(|c| matcher::key(c) == k)
+            {
+                return 1;
+            }
+            if let Some(req_skill) = self.req.skills.iter().find(|r| {
+                matcher::key(&r.term) == k
+                    || matcher::all_aliases(&r.term, &r.aliases)
+                        .iter()
+                        .any(|a| matcher::key(a) == k)
+            }) {
+                let p = if req_skill.required {
+                    1
+                } else {
+                    req_skill.priority.clamp(1, 3)
+                };
+                best = best.min(p);
+            }
+        }
+        best
+    }
+
+    /// Score-driven project swaps for unshown bank projects Suggest didn't already propose: evaluates every
+    /// `(unshown, shown)` pair in each `Projects` section using real `score()` math and proposes the highest-gain
+    /// 1-for-1 swaps, pre-sized to the replaced entry's bullet count so they fit cleanly on one page.
+    fn auto_bank_swaps(&self, out: &mut Out, base: &Resume) {
+        const MAX_BANK_EDITS: usize = 3;
+        const MIN_SCORE_GAIN: f64 = 1.0;
+
+        let mut used_in: BTreeSet<String> = BTreeSet::new();
+        let mut used_out: BTreeSet<String> = BTreeSet::new();
+        let mut bank_count = 0usize;
+        let mut working = base.clone();
+
+        for c in &out.changes {
+            match &c.op {
+                Op::Include { entry, .. } => {
+                    used_in.insert(entry.clone());
+                    bank_count += 1;
+                }
+                Op::SwapEntry {
+                    out: replaced,
+                    entry,
+                    bullets,
+                } => {
+                    used_in.insert(entry.clone());
+                    used_out.insert(replaced.clone());
+                    bank_count += 1;
+                    // Reflect Suggest's swap in `working` so we don't redundantly cover the same missing skills.
+                    if let Some((_, be)) = bank_entry(self.bank, entry)
+                        && let Ok(shown) = shown_entry(be, bullets, &c.key)
+                    {
+                        for sec in &mut working.sections {
+                            if let Some(ei) = sec.entries.iter().position(|e| e.id == *replaced) {
+                                sec.entries[ei] = shown;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Op::Exclude { entry } => {
+                    used_out.insert(entry.clone());
+                }
+                _ => {}
+            }
+        }
+
+        if bank_count >= MAX_BANK_EDITS {
+            return;
+        }
+
+        let facts = PageFacts {
+            pages: 1,
+            page_limit: 1,
+            ats_safe: true,
+            pdf_text: None,
+        };
+        let today = (2026, 1);
+
+        while bank_count < MAX_BANK_EDITS {
+            let base_score = score(&working, self.req, &facts, today);
+            let base_literal: BTreeSet<&str> = base_score
+                .skills
+                .iter()
+                .filter(|s| s.status.literal())
+                .map(|s| s.term.as_str())
+                .collect();
+
+            let mut best_choice: Option<(
+                usize,       // section index in `working`
+                usize,       // entry index in `working.sections[si]`
+                String,      // shown (replaced) entry id
+                String,      // shown (replaced) entry name
+                String,      // unshown (incoming) entry id
+                String,      // unshown (incoming) entry name
+                Vec<String>, // chosen bullet ids ([] for all)
+                Vec<String>, // newly covered requirement skills
+                f64,         // score total gain
+            )> = None;
+
+            for (si, rsec) in working.sections.iter().enumerate() {
+                if rsec.kind != Some(SectionKind::Projects) || rsec.entries.is_empty() {
+                    continue;
+                }
+                let Some(bsec) = self.bank.sections.iter().find(|s| s.id == rsec.id) else {
+                    continue;
+                };
+                let shown_ids: BTreeSet<&str> =
+                    rsec.entries.iter().map(|e| e.id.as_str()).collect();
+                let unshown: Vec<_> = bsec
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        !shown_ids.contains(e.id.as_str())
+                            && !used_in.contains(&e.id)
+                            && !e.bullets.is_empty()
+                    })
+                    .collect();
+                if unshown.is_empty() {
+                    continue;
+                }
+
+                for (ei, cur) in rsec.entries.iter().enumerate() {
+                    if used_out.contains(&cur.id) {
+                        continue;
+                    }
+                    let mut without_cur = working.clone();
+                    without_cur.sections[si].entries.remove(ei);
+                    let covered_elsewhere = Page::of_resume(&without_cur);
+                    let slot_bullets = cur.bullets.len().max(1);
+
+                    for cand in &unshown {
+                        let bullets =
+                            best_bullets(cand, self.req, Some(&covered_elsewhere), slot_bullets);
+                        let Ok(entry) = shown_entry(cand, &bullets, "auto") else {
+                            continue;
+                        };
+                        let mut trial = working.clone();
+                        trial.sections[si].entries[ei] = entry;
+                        let trial_score = score(&trial, self.req, &facts, today);
+                        let delta = trial_score.total - base_score.total;
+                        if delta < MIN_SCORE_GAIN {
+                            continue;
+                        }
+                        let added_skills: Vec<String> = trial_score
+                            .skills
+                            .iter()
+                            .filter(|s| {
+                                s.status.literal() && !base_literal.contains(s.term.as_str())
+                            })
+                            .map(|s| s.term.clone())
+                            .collect();
+                        if added_skills.is_empty() {
+                            continue;
+                        }
+                        let better = best_choice
+                            .as_ref()
+                            .is_none_or(|b| delta > b.8 + 0.01);
+                        if better {
+                            best_choice = Some((
+                                si,
+                                ei,
+                                cur.id.clone(),
+                                cur.name.clone(),
+                                cand.id.clone(),
+                                cand.name.clone(),
+                                bullets,
+                                added_skills,
+                                delta,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let Some((si, ei, out_id, out_name, in_id, in_name, bullets, added_skills, _)) =
+                best_choice
+            else {
+                break;
+            };
+
+            let priority = self.bank_priority(&added_skills);
+            let shown_skills = added_skills
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let why = format!("{in_name} adds {shown_skills}; {out_name} is weaker here");
+            let c = Change::new(
+                Op::SwapEntry {
+                    out: out_id.clone(),
+                    entry: in_id.clone(),
+                    bullets: bullets.clone(),
+                },
+                Origin::Suggested,
+                out_name,
+                added_skills,
+                why,
+                priority,
+                "bank".into(),
+            );
+            if let Some((_, be)) = bank_entry(self.bank, &in_id)
+                && let Ok(entry) = shown_entry(be, &bullets, &c.key)
+            {
+                working.sections[si].entries[ei] = entry;
+            }
+            used_in.insert(in_id);
+            used_out.insert(out_id);
+            bank_count += 1;
             out.push(c);
         }
     }

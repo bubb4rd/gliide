@@ -42,7 +42,7 @@
 
   const standing = $derived(proposalState(review, p));
   const change = $derived(find(review, p.key));
-  const isRemoval = $derived(p.edit.kind === "cut" || p.edit.kind === "remove-skill");
+  const isRemoval = $derived(p.edit.kind === "cut" || p.edit.kind === "remove-skill" || p.edit.kind === "exclude");
   const fallbackText = $derived.by(() => {
     switch (p.edit.kind) {
       case "skill":
@@ -52,6 +52,10 @@
         return p.was ?? p.edit.bullet;
       case "include":
         return p.edit.entry;
+      case "swap-entry":
+        return `${p.edit.entry} in place of ${p.was ?? p.edit.out}`;
+      case "exclude":
+        return p.was ?? p.edit.entry;
       case "bullet":
       case "line":
       case "summary":

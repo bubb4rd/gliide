@@ -27,7 +27,10 @@
 use std::collections::BTreeMap;
 
 use resume_core::apply::{ApplyError, apply};
+use resume_core::bank::BankEntry;
+use resume_core::candidates::trim_one_bullet;
 use resume_core::change::{Change, Decision, Draft, Op, Origin, State};
+use resume_core::matcher::Page;
 use resume_core::{
     Bank, Master, PageFacts, Requirements, ResolveError, Resume, Score, resolve, score,
 };
@@ -132,7 +135,7 @@ pub fn tailor(
     let ceiling = cx.score(&ceiling_fit.resume, &ceiling_fit.rendered, renderer)?;
 
     let points = cx.points(
-        changes,
+        &drafted.working,
         &drafted.slots,
         projected.total,
         renderer,
@@ -251,6 +254,8 @@ struct Fitted {
     resume: Resume,
     rendered: Rendered,
     slots: Vec<Slot>,
+    /// Working changes after any automatic bullet trimming for bank swaps/includes.
+    working: Vec<Change>,
 }
 
 struct Cx<'a> {
@@ -406,48 +411,272 @@ impl Cx<'_> {
         }
 
         // The page loop.
+        let mut working = changes.to_vec();
         let mut rounds = 0;
-        loop {
-            let resume = self.apply_in(changes, &mut slots)?;
+        let mut evicted: Vec<(usize, u8)> = Vec::new();
+        let (mut resume, mut rendered) = loop {
+            let resume = self.apply_in(&working, &mut slots)?;
             let rendered = renderer.render(&serde_json::to_string(&resume)?, false)?;
             rounds += 1;
             compiles.fit += 1;
             let pages = rendered.metrics.pages;
-            let next = (pages > self.master.page_limit && rounds < MAX_ROUNDS)
-                .then(|| next_out(changes, &slots, &rendered.metrics))
-                .flatten();
-            let Some(i) = next else {
-                if pages > self.master.page_limit {
-                    for (c, s) in changes.iter().zip(&mut slots) {
-                        if s.is_in() && s.immune && tier(c, &rendered.metrics).is_some() {
-                            s.over(format!("the resume runs to {pages} pages"));
+            if pages <= self.master.page_limit || rounds >= MAX_ROUNDS {
+                break (resume, rendered);
+            }
+            // First, trim any active non-immune SwapEntry whose bullet count exceeds the entry it replaces.
+            if self.trim_oversized_swap(&mut working, &slots) {
+                continue;
+            }
+            let Some(i) = next_out(&working, &slots, &rendered.metrics) else {
+                break (resume, rendered);
+            };
+            // Before dropping a bank swap or include entirely, try trimming its least-relevant bullet.
+            if self.trim_bank_change(&mut working[i]) {
+                continue;
+            }
+            if let Some(t) = tier(&working[i], &rendered.metrics) {
+                evicted.push((i, t));
+            }
+            slots[i].over("the page would overflow".into());
+        };
+
+        // Cross-tier backfill: if a higher-tier change (e.g. Summary) was evicted after lower-tier changes
+        // (e.g. Include or SwapEntry), try re-enabling the lower-tier ones that now fit, highest score gain first.
+        if rendered.metrics.pages <= self.master.page_limit
+            && let Some(max_tier) = evicted.iter().map(|&(_, t)| t).max()
+        {
+            let mut retry: Vec<usize> = evicted
+                .iter()
+                .filter(|&&(_, t)| t < max_tier)
+                .map(|&(i, _)| i)
+                .collect();
+            if !retry.is_empty() {
+                let current_score = self.text_score(&resume);
+                retry.sort_by(|&a, &b| {
+                    working[a]
+                        .priority
+                        .cmp(&working[b].priority)
+                        .then_with(|| {
+                            let ga = self.tentative_gain(&working, &slots, a, current_score);
+                            let gb = self.tentative_gain(&working, &slots, b, current_score);
+                            gb.total_cmp(&ga)
+                        })
+                });
+                for i in retry {
+                    if rounds >= MAX_ROUNDS {
+                        break;
+                    }
+                    let saved_change = working[i].clone();
+                    let saved_slot = slots[i].clone();
+                    slots[i].state = State::In;
+                    // For a swapped-in entry, pre-match the replaced entry's bullet count if it has more bullets.
+                    self.match_swap_slot_bullets(&mut working[i]);
+                    let mut kept = false;
+                    while rounds < MAX_ROUNDS {
+                        let Ok(cand_resume) = self.apply(in_changes(&working, &slots)) else {
+                            break;
+                        };
+                        let cand_rendered =
+                            renderer.render(&serde_json::to_string(&cand_resume)?, false)?;
+                        rounds += 1;
+                        compiles.fit += 1;
+                        if cand_rendered.metrics.pages <= self.master.page_limit {
+                            resume = cand_resume;
+                            rendered = cand_rendered;
+                            kept = true;
+                            break;
+                        }
+                        if !self.trim_bank_change(&mut working[i]) {
+                            break;
                         }
                     }
-                }
-                // Your skills on a line that grew (the measure pass only checks lines with movable additions).
-                for (c, s) in changes.iter().zip(&mut slots) {
-                    if let Op::SkillAdd { group, .. } = &c.op
-                        && s.is_in()
-                        && s.immune
-                        && let Some(g) = rendered
-                            .metrics
-                            .groups
-                            .iter()
-                            .find(|g| &g.id == group && g.lines > g.orig)
-                    {
-                        s.over(format!(
-                            "the skills line takes {} lines, not {}",
-                            g.lines, g.orig
-                        ));
+                    if !kept {
+                        working[i] = saved_change;
+                        slots[i] = saved_slot;
                     }
                 }
-                return Ok(Fitted {
-                    resume,
-                    rendered,
-                    slots,
-                });
+            }
+        }
+
+        let pages = rendered.metrics.pages;
+        if pages > self.master.page_limit {
+            for (c, s) in working.iter().zip(&mut slots) {
+                if s.is_in() && s.immune && tier(c, &rendered.metrics).is_some() {
+                    s.over(format!("the resume runs to {pages} pages"));
+                }
+            }
+        }
+        // Your skills on a line that grew (the measure pass only checks lines with movable additions).
+        for (c, s) in working.iter().zip(&mut slots) {
+            if let Op::SkillAdd { group, .. } = &c.op
+                && s.is_in()
+                && s.immune
+                && let Some(g) = rendered
+                    .metrics
+                    .groups
+                    .iter()
+                    .find(|g| &g.id == group && g.lines > g.orig)
+            {
+                s.over(format!(
+                    "the skills line takes {} lines, not {}",
+                    g.lines, g.orig
+                ));
+            }
+        }
+        Ok(Fitted {
+            resume,
+            rendered,
+            slots,
+            working,
+        })
+    }
+
+    /// Trims one least-relevant bullet from the first active non-immune `SwapEntry` whose bullet count exceeds the
+    /// entry it replaces on `self.base`.
+    fn trim_oversized_swap(&self, working: &mut [Change], slots: &[Slot]) -> bool {
+        for (c, s) in working.iter_mut().zip(slots) {
+            if !s.is_in() || s.immune {
+                continue;
+            }
+            let Op::SwapEntry {
+                out,
+                entry,
+                bullets,
+            } = &mut c.op
+            else {
+                continue;
             };
-            slots[i].over("the page would overflow".into());
+            let Some(be) = self.find_bank_entry(entry) else {
+                continue;
+            };
+            let out_count = self
+                .base
+                .sections
+                .iter()
+                .flat_map(|sec| &sec.entries)
+                .find(|e| e.id == *out)
+                .map_or(0, |e| e.bullets.len());
+            let cur_count = if bullets.is_empty() {
+                be.bullets.len()
+            } else {
+                bullets.len()
+            };
+            if cur_count > out_count.max(1) {
+                let covered = self.page_without(out);
+                if let Some(next) = trim_one_bullet(be, bullets, self.req, Some(&covered)) {
+                    *bullets = next;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// If `c` is a `SwapEntry` whose effective bullet count exceeds the replaced entry's bullet count, trims it down
+    /// to match the slot before a backfill render.
+    fn match_swap_slot_bullets(&self, c: &mut Change) {
+        let Op::SwapEntry {
+            out,
+            entry,
+            bullets,
+        } = &mut c.op
+        else {
+            return;
+        };
+        let Some(be) = self.find_bank_entry(entry) else {
+            return;
+        };
+        let out_count = self
+            .base
+            .sections
+            .iter()
+            .flat_map(|sec| &sec.entries)
+            .find(|e| e.id == *out)
+            .map_or(0, |e| e.bullets.len())
+            .max(1);
+        let covered = self.page_without(out);
+        while (if bullets.is_empty() {
+            be.bullets.len()
+        } else {
+            bullets.len()
+        }) > out_count
+        {
+            let Some(next) = trim_one_bullet(be, bullets, self.req, Some(&covered)) else {
+                break;
+            };
+            *bullets = next;
+        }
+    }
+
+    /// Trims one least-relevant bullet from a `SwapEntry` or `Include` change, returning `true` if trimmed.
+    fn trim_bank_change(&self, c: &mut Change) -> bool {
+        let (entry_id, out_id, bullets) = match &mut c.op {
+            Op::SwapEntry {
+                out,
+                entry,
+                bullets,
+            } => (entry.as_str(), Some(out.as_str()), bullets),
+            Op::Include { entry, bullets } => (entry.as_str(), None, bullets),
+            _ => return false,
+        };
+        let Some(be) = self.find_bank_entry(entry_id) else {
+            return false;
+        };
+        let covered = match out_id {
+            Some(out) => self.page_without(out),
+            None => Page::of_resume(self.base),
+        };
+        if let Some(next) = trim_one_bullet(be, bullets, self.req, Some(&covered)) {
+            *bullets = next;
+            return true;
+        }
+        false
+    }
+
+    fn find_bank_entry(&self, id: &str) -> Option<&BankEntry> {
+        self.bank
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .find(|e| e.id == id)
+    }
+
+    fn page_without(&self, out_id: &str) -> Page {
+        let mut r = self.base.clone();
+        for s in &mut r.sections {
+            s.entries.retain(|e| e.id != out_id);
+        }
+        Page::of_resume(&r)
+    }
+
+    /// Fast text-only score (no Typst compile) used to prioritize backfill order.
+    fn text_score(&self, resume: &Resume) -> f64 {
+        let facts = PageFacts {
+            pages: 1,
+            page_limit: self.master.page_limit,
+            ats_safe: self.ats_safe,
+            pdf_text: None,
+        };
+        score(resume, self.req, &facts, self.today).total
+    }
+
+    /// Estimated score gain of re-enabling change `i` against `current_score`.
+    fn tentative_gain(
+        &self,
+        working: &[Change],
+        slots: &[Slot],
+        i: usize,
+        current_score: f64,
+    ) -> f64 {
+        let set = working
+            .iter()
+            .zip(slots)
+            .enumerate()
+            .filter(|&(j, (_, s))| j == i || s.is_in())
+            .map(|(_, (c, _))| c);
+        match self.apply(set) {
+            Ok(r) => self.text_score(&r) - current_score,
+            Err(_) => f64::NEG_INFINITY,
         }
     }
 
@@ -586,11 +815,12 @@ fn next_out(changes: &[Change], slots: &[Slot], metrics: &Metrics) -> Option<usi
     best.map(|(_, _, i)| i)
 }
 
-/// Which page-loop tier a change is in: 0 bank entry, 1 new bullet, 2 skill addition on a skills line that grew,
-/// 3 summary; none for changes that don't add lines.
+/// Which page-loop tier a change is in (lowest evicted first):
+/// 0 new bank entry (`Include`), 1 new bullet (`Add`), 2 skill addition on a skills line that grew,
+/// 3 summary (`Summary`), 4 1-for-1 entry swap (`SwapEntry`); none for changes that don't add lines.
 fn tier(c: &Change, metrics: &Metrics) -> Option<u8> {
     match &c.op {
-        Op::Include { .. } | Op::SwapEntry { .. } => Some(0),
+        Op::Include { .. } => Some(0),
         Op::Add { .. } => Some(1),
         Op::SkillAdd { group, .. } => metrics
             .groups
@@ -598,6 +828,7 @@ fn tier(c: &Change, metrics: &Metrics) -> Option<u8> {
             .any(|g| &g.id == group && g.lines > g.orig)
             .then_some(2),
         Op::Summary { .. } => Some(3),
+        Op::SwapEntry { .. } => Some(4),
         _ => None,
     }
 }

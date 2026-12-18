@@ -47,6 +47,10 @@ export function editTarget(edit: CustomEdit): string {
       return edit.bullet;
     case "include":
       return edit.entry;
+    case "swap-entry":
+      return edit.out;
+    case "exclude":
+      return edit.entry;
     case "summary":
       return "summary";
   }
