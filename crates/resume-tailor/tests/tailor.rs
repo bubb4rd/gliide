@@ -572,3 +572,84 @@ fn swap_entry_survives_overflowing_summary_and_auto_trims_bullets() {
     );
     assert!(t.compiles.fit <= 1 + 2 * MAX_ROUNDS);
 }
+
+#[test]
+fn line_edit_on_swapped_in_entry_applies_and_leaves_out_when_swap_is_off() {
+    use resume_core::bank::{BankBullet, BankEntry};
+
+    let (mut bank, master) = fixture();
+    let projects = bank
+        .sections
+        .iter_mut()
+        .find(|s| s.id == "projects")
+        .expect("projects section");
+    projects.entries.push(BankEntry {
+        id: "kiln".into(),
+        name: "Kiln".into(),
+        url: String::new(),
+        place: String::new(),
+        dates: "2026".into(),
+        subtitle: "Rust, Docker".into(),
+        notes: vec![],
+        bullets: vec![BankBullet {
+            id: "kiln.1".into(),
+            text: "Built a small Rust build runner in Docker".into(),
+            variants: vec![],
+            skills: vec!["Rust".into(), "Docker".into()],
+        }],
+        facts: vec![],
+        tags: vec![],
+        start: None,
+        end: None,
+    });
+    let req = req();
+    let swap = Change {
+        origin: Origin::Yours,
+        section: "bank".into(),
+        ..change(
+            Op::SwapEntry {
+                out: "tidepool".into(),
+                entry: "kiln".into(),
+                bullets: vec!["kiln.1".into()],
+            },
+            1,
+        )
+    };
+    let set = Change {
+        origin: Origin::Yours,
+        section: "projects".into(),
+        ..change(
+            Op::Set {
+                line: "kiln.1".into(),
+                text: "Built a Rust container runner in Docker for local builds".into(),
+            },
+            1,
+        )
+    };
+    let changes = [swap.clone(), set.clone()];
+    let mut r = Renderer::new(&Template::classic_serif(), FontOptions::default());
+
+    let t = tailor(&bank, &master, &req, &changes, &Draft::default(), &mut r, TODAY).unwrap();
+    assert_eq!(t.states[&swap.key], State::In);
+    assert_eq!(t.states[&set.key], State::In, "states: {:?}", t.states);
+    assert_eq!(
+        t.after.get(&set.key).map(String::as_str),
+        Some("Built a Rust container runner in Docker for local builds")
+    );
+    let text = resume_text(&t.resume);
+    assert!(
+        text.contains("Built a Rust container runner in Docker for local builds"),
+        "{text}"
+    );
+
+    // Taking back the swap leaves out the dependent edit cleanly rather than failing tailor().
+    let mut draft = Draft::default();
+    draft.decisions.insert(swap.key.clone(), Decision::Off);
+    let t = tailor(&bank, &master, &req, &changes, &draft, &mut r, TODAY).unwrap();
+    assert_eq!(t.states[&swap.key], State::Off);
+    assert!(
+        matches!(t.states[&set.key], State::LeftOut { .. }),
+        "expected LeftOut when swap is off, got {:?}",
+        t.states[&set.key]
+    );
+}

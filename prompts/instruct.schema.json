@@ -3,16 +3,34 @@
   "additionalProperties": false,
   "required": ["reply", "edits", "skipped"],
   "properties": {
-    "reply": { "type": "string", "minLength": 1, "maxLength": 240 },
+    "reply": { "type": "string", "minLength": 1, "maxLength": 400 },
     "edits": {
       "type": "array",
-      "maxItems": 6,
+      "maxItems": 16,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["kind", "id", "text", "why"],
         "properties": {
-          "kind": { "enum": ["line", "summary", "bullet", "skill", "cut", "remove_skill", "include", "swap_entry", "exclude"] },
+          "kind": {
+            "enum": [
+              "line",
+              "summary",
+              "bullet",
+              "skill",
+              "cut",
+              "remove_skill",
+              "rename_skill",
+              "move_skill",
+              "subtitle",
+              "reorder",
+              "include",
+              "swap_entry",
+              "exclude",
+              "exclude_skill_line",
+              "exclude_section"
+            ]
+          },
           "id": { "type": "string", "maxLength": 60 },
           "text": { "type": "string", "maxLength": 320 },
           "why": { "type": "string", "maxLength": 100 }
@@ -21,7 +39,7 @@
     },
     "skipped": {
       "type": "array",
-      "maxItems": 6,
+      "maxItems": 8,
       "items": {
         "type": "object",
         "additionalProperties": false,

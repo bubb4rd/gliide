@@ -52,6 +52,7 @@ pub fn apply(bank: &Bank, master: &Master, changes: &[&Change]) -> Result<Resume
     let mut ordered: Vec<&Change> = changes.to_vec();
     ordered.sort_by_key(|c| phase(&c.op));
     let mut gone = BTreeSet::new();
+    let mut cut_notes: BTreeSet<(String, usize)> = BTreeSet::new();
     for c in ordered {
         let target = match &c.op {
             Op::Rewrite { bullet, .. } | Op::UseVariant { bullet, .. } | Op::Cut { bullet } => {
@@ -59,7 +60,12 @@ pub fn apply(bank: &Bank, master: &Master, changes: &[&Change]) -> Result<Resume
             }
             Op::Set { line, .. } | Op::Swap { line, .. } => Some(line),
             Op::NoteAdd { note, .. } => Some(note),
-            Op::Add { entry, .. } => Some(entry),
+            Op::Add { entry, .. } | Op::Subtitle { entry, .. } => Some(entry),
+            Op::SkillAdd { group, .. }
+            | Op::SkillRemove { group, .. }
+            | Op::SkillRename { group, .. } => Some(group),
+            Op::SkillMove { from, .. } => Some(from),
+            Op::Reorder { section, .. } => Some(section),
             _ => None,
         };
         if target.is_some_and(|t| gone.contains(t)) {
@@ -73,7 +79,45 @@ pub fn apply(bank: &Bank, master: &Master, changes: &[&Change]) -> Result<Resume
             gone.extend(e.bullets.iter().map(|b| b.id.clone()));
             gone.extend((1..=e.notes.len()).map(|n| format!("{}#{n}", e.id)));
         }
-        apply_one(bank, &mut r, c)?;
+        if let Op::ExcludeGroup { group } = &c.op {
+            gone.insert(group.clone());
+        }
+        if let Op::ExcludeSection { section } = &c.op
+            && let Some(s) = r.sections.iter().find(|s| s.id == *section)
+        {
+            gone.insert(s.id.clone());
+            for e in &s.entries {
+                gone.insert(e.id.clone());
+                gone.extend(e.bullets.iter().map(|b| b.id.clone()));
+                gone.extend((1..=e.notes.len()).map(|n| format!("{}#{n}", e.id)));
+            }
+            for g in &s.groups {
+                gone.insert(g.id.clone());
+            }
+        }
+        apply_one(bank, &mut r, c, &mut cut_notes)?;
+        if let Op::Include { entry, .. } | Op::SwapEntry { entry, .. } = &c.op
+            && let Some((si, ei)) = entry_at(&r, entry)
+        {
+            let e = &r.sections[si].entries[ei];
+            gone.remove(&e.id);
+            for b in &e.bullets {
+                gone.remove(&b.id);
+            }
+            for n in 1..=e.notes.len() {
+                gone.remove(&format!("{}#{n}", e.id));
+            }
+        }
+    }
+    if !cut_notes.is_empty() {
+        for e in r.sections.iter_mut().flat_map(|s| s.entries.iter_mut()) {
+            let mut idx = 0usize;
+            e.notes.retain(|_| {
+                let keep = !cut_notes.contains(&(e.id.clone(), idx));
+                idx += 1;
+                keep
+            });
+        }
     }
     for g in r.sections.iter_mut().flat_map(|s| s.groups.iter_mut()) {
         if let Some(orig) = &g.orig {
@@ -88,26 +132,35 @@ pub fn apply(bank: &Bank, master: &Master, changes: &[&Change]) -> Result<Resume
     Ok(r)
 }
 
-/// Apply order. Your text for a line (`set`) comes after the other edits to it, so it is what the line ends up saying.
+/// Apply order. Entry- and section-level changes keep their own order so a later swap or exclusion can act on an
+/// entry an earlier one put on the page. Added bullets run before line edits and cuts so follow-up turns can edit or
+/// cut them. Your text for a line (`set`) comes after the other edits to it, so it is what the line ends up saying.
 fn phase(op: &Op) -> u8 {
     match op {
-        Op::Exclude { .. } => 0,
-        Op::SwapEntry { .. } => 1,
-        Op::Include { .. } => 2,
-        Op::Reorder { .. } => 3,
-        Op::Rewrite { .. } | Op::UseVariant { .. } | Op::Swap { .. } | Op::NoteAdd { .. } => 4,
-        Op::Set { .. } => 5,
-        Op::Cut { .. } => 6,
-        Op::Add { .. } => 7,
+        Op::Exclude { .. }
+        | Op::SwapEntry { .. }
+        | Op::Include { .. }
+        | Op::ExcludeGroup { .. }
+        | Op::ExcludeSection { .. } => 0,
+        Op::Reorder { .. } => 1,
+        Op::Add { .. } => 2,
+        Op::Rewrite { .. } | Op::UseVariant { .. } | Op::Swap { .. } | Op::NoteAdd { .. } => 3,
+        Op::Set { .. } | Op::Subtitle { .. } => 4,
+        Op::Cut { .. } => 5,
         Op::SkillAdd { .. }
         | Op::SkillRemove { .. }
         | Op::SkillRename { .. }
-        | Op::SkillMove { .. } => 8,
-        Op::Summary { .. } => 9,
+        | Op::SkillMove { .. } => 6,
+        Op::Summary { .. } => 7,
     }
 }
 
-fn apply_one(bank: &Bank, r: &mut Resume, c: &Change) -> Result<(), ApplyError> {
+fn apply_one(
+    bank: &Bank,
+    r: &mut Resume,
+    c: &Change,
+    cut_notes: &mut BTreeSet<(String, usize)>,
+) -> Result<(), ApplyError> {
     let key = &c.key;
     let unknown = |what: &'static str, id: &str| ApplyError::Unknown {
         key: key.clone(),
@@ -201,13 +254,45 @@ fn apply_one(bank: &Bank, r: &mut Resume, c: &Change) -> Result<(), ApplyError> 
             set_note(n, text);
         }
         Op::Cut { bullet } => {
-            let e = r
+            if let Some((entry, i)) = note_ref(bullet) {
+                let (si, ei) = entry_at(r, entry).ok_or_else(|| unknown("note line", bullet))?;
+                if i >= r.sections[si].entries[ei].notes.len() {
+                    return Err(unknown("note line", bullet));
+                }
+                cut_notes.insert((entry.to_owned(), i));
+            } else {
+                let e = r
+                    .sections
+                    .iter_mut()
+                    .flat_map(|s| s.entries.iter_mut())
+                    .find(|e| e.bullets.iter().any(|b| b.id == *bullet))
+                    .ok_or_else(|| unknown("bullet", bullet))?;
+                e.bullets.retain(|b| b.id != *bullet);
+            }
+        }
+        Op::Subtitle { entry, text } => {
+            let (si, ei) = entry_at(r, entry).ok_or_else(|| unknown("entry", entry))?;
+            r.sections[si].entries[ei].subtitle = text.clone();
+        }
+        Op::ExcludeGroup { group } => {
+            let Some((si, gi)) = r.sections.iter().enumerate().find_map(|(si, s)| {
+                s.groups.iter().position(|g| g.id == *group).map(|gi| (si, gi))
+            }) else {
+                return Err(unknown("skills line", group));
+            };
+            let s = &mut r.sections[si];
+            s.groups.remove(gi);
+            if s.entries.is_empty() && s.groups.is_empty() {
+                r.sections.remove(si);
+            }
+        }
+        Op::ExcludeSection { section } => {
+            let si = r
                 .sections
-                .iter_mut()
-                .flat_map(|s| s.entries.iter_mut())
-                .find(|e| e.bullets.iter().any(|b| b.id == *bullet))
-                .ok_or_else(|| unknown("bullet", bullet))?;
-            e.bullets.retain(|b| b.id != *bullet);
+                .iter()
+                .position(|s| s.id == *section)
+                .ok_or_else(|| unknown("section", section))?;
+            r.sections.remove(si);
         }
         Op::Add { entry, text } => {
             let (si, ei) = entry_at(r, entry).ok_or_else(|| unknown("entry", entry))?;

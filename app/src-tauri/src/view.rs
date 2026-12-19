@@ -70,7 +70,7 @@ pub fn review(
         ceiling: score_view(&t.ceiling),
         skills,
         groups: groups(r, changes, draft, t),
-        lines: lines(r, changes, t),
+        lines: lines(changes, t),
         gaps: r
             .suggestions
             .gaps
@@ -339,20 +339,19 @@ pub fn entry_label(e: &Entry) -> String {
         .join(" · ")
 }
 
-/// The master's lines no change touches, in page order: the summary, then each entry's note lines and bullets, for
-/// the entries on the page. A line a change targets (suggested or yours, in or off) is edited through its row.
-fn lines(r: &Review, changes: &[Change], t: &Tailored) -> Vec<LineView> {
+/// The page's lines no change touches, in page order: the summary, then each shown entry's note lines and bullets
+/// (including entries swapped in or included from your bank). A line a change targets (suggested or yours, in or off)
+/// is edited through its row.
+fn lines(changes: &[Change], t: &Tailored) -> Vec<LineView> {
     let touched: HashSet<&str> = changes.iter().filter_map(|c| target_line(&c.op)).collect();
-    let summary_touched = changes.iter().any(|c| matches!(c.op, Op::Summary { .. }));
-    let shown: HashSet<&str> = t
-        .resume
-        .sections
+    let added: HashSet<&str> = changes
         .iter()
-        .flat_map(|s| &s.entries)
-        .map(|e| e.id.as_str())
+        .filter(|c| matches!(c.op, Op::Add { .. }))
+        .map(|c| c.key.as_str())
         .collect();
+    let summary_touched = changes.iter().any(|c| matches!(c.op, Op::Summary { .. }));
     let mut out = Vec::new();
-    for s in &r.base.sections {
+    for s in &t.resume.sections {
         // The summary is one line (`Op::Summary`), whatever entry holds it.
         if s.kind == Some(SectionKind::Summary) {
             let text = s.entries.first().and_then(|e| {
@@ -373,7 +372,7 @@ fn lines(r: &Review, changes: &[Change], t: &Tailored) -> Vec<LineView> {
             }
             continue;
         }
-        for e in s.entries.iter().filter(|e| shown.contains(e.id.as_str())) {
+        for e in &s.entries {
             let place = entry_label(e);
             for (i, n) in e.notes.iter().enumerate() {
                 let id = format!("{}#{}", e.id, i + 1);
@@ -391,7 +390,11 @@ fn lines(r: &Review, changes: &[Change], t: &Tailored) -> Vec<LineView> {
                     rewritable: false,
                 });
             }
-            for b in e.bullets.iter().filter(|b| !touched.contains(b.id.as_str())) {
+            for b in e
+                .bullets
+                .iter()
+                .filter(|b| !touched.contains(b.id.as_str()) && !added.contains(b.id.as_str()))
+            {
                 out.push(LineView {
                     line: Some(b.id.clone()),
                     place: place.clone(),
@@ -457,7 +460,7 @@ fn change_view(r: &Review, c: &Change, draft: &Draft, t: &Tailored) -> ChangeVie
         points: t.points.get(&c.key).copied(),
         yours: c.origin == Origin::Yours,
         custom: draft.custom.iter().any(|x| x.key == c.key),
-        editable: line_edit || matches!(c.op, Op::Add { .. } | Op::Summary { .. }),
+        editable: line_edit || matches!(c.op, Op::Add { .. } | Op::Summary { .. } | Op::Subtitle { .. }),
         rewritable: rewritable(&c.op),
         savable: savable(r, c, t).is_some(),
         why: c.why.clone(),
@@ -500,13 +503,19 @@ fn text_of(r: &Review, c: &Change, t: &Tailored) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Op::Subtitle { entry, text } if text.trim().is_empty() => {
+            format!("Remove subtitle on {}", entry_name(r, entry))
+        }
+        Op::Subtitle { entry, text } => format!("Set {} subtitle to “{text}”", entry_name(r, entry)),
+        Op::ExcludeGroup { group: g } => format!("Hide skills line {}", group(g)),
+        Op::ExcludeSection { section } => format!("Hide section {}", section_label(r, t, section)),
     }
 }
 
 /// The text a line edit, new bullet or summary puts on the page (what Rewrite starts from).
 pub fn line_text(c: &Change, t: &Tailored) -> String {
     match &c.op {
-        Op::Add { text, .. } | Op::Summary { text } => text.clone(),
+        Op::Add { text, .. } | Op::Summary { text } | Op::Subtitle { text, .. } => text.clone(),
         _ => t
             .after
             .get(&c.key)
@@ -532,12 +541,17 @@ pub fn target_line(op: &Op) -> Option<&str> {
 pub fn scope_target(op: &Op) -> Option<String> {
     match op {
         Op::Summary { .. } => Some("summary".to_owned()),
-        Op::Add { entry, .. } => Some(entry.clone()),
+        Op::Add { entry, .. } | Op::Subtitle { entry, .. } => Some(entry.clone()),
         Op::SkillAdd { group, .. }
         | Op::SkillRemove { group, .. }
         | Op::SkillRename { group, .. }
-        | Op::SkillMove { from: group, .. } => Some(group.clone()),
-        Op::Include { .. } | Op::Exclude { .. } | Op::SwapEntry { .. } | Op::Reorder { .. } => None,
+        | Op::SkillMove { from: group, .. }
+        | Op::ExcludeGroup { group } => Some(group.clone()),
+        Op::Include { .. }
+        | Op::Exclude { .. }
+        | Op::SwapEntry { .. }
+        | Op::Reorder { .. }
+        | Op::ExcludeSection { .. } => None,
         op => target_line(op).map(str::to_owned),
     }
 }
@@ -602,6 +616,9 @@ fn meta(r: &Review, c: &Change, t: &Tailored, is_in: bool, unmarked: &[String]) 
         Op::Exclude { .. } => "Leave out".to_owned(),
         Op::SwapEntry { .. } => "Swap entry".to_owned(),
         Op::Reorder { .. } => "Reorder".to_owned(),
+        Op::Subtitle { .. } => "Subtitle".to_owned(),
+        Op::ExcludeGroup { .. } => "Hide skills line".to_owned(),
+        Op::ExcludeSection { .. } => "Hide section".to_owned(),
         Op::Summary { .. } => "Summary".to_owned(),
     };
     let mut parts = vec![label];

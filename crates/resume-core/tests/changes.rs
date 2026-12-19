@@ -1250,3 +1250,120 @@ fn auto_bank_swaps_proposes_best_missing_project_sized_to_slot() {
     // MasterOnly never auto-swaps.
     assert!(changes_of(&s, &bank, &master, &req, Mode::MasterOnly).is_empty());
 }
+
+#[test]
+fn chained_entry_ops_act_on_swapped_in_entry() {
+    let (bank, master) = setup();
+    let mk = |op: Op| {
+        Change::new(
+            op,
+            Origin::Yours,
+            String::new(),
+            vec![],
+            String::new(),
+            1,
+            "x".into(),
+        )
+    };
+    let swap_in = mk(Op::SwapEntry {
+        out: "tidepool".into(),
+        entry: "pixel".into(),
+        bullets: vec![],
+    });
+    let edit_swapped = mk(Op::Set {
+        line: "pixel.1".into(),
+        text: "Tightened pixel bullet".into(),
+    });
+    let r = apply(&bank, &master, &[&swap_in, &edit_swapped]).unwrap();
+    assert!(!on(&r, "tidepool") && on(&r, "pixel"));
+    assert_eq!(bullet(&r, "pixel.1").text, "Tightened pixel bullet");
+
+    // Excluding or re-swapping an entry that an earlier swap put on the page also succeeds in order.
+    let exclude_swapped = mk(Op::Exclude {
+        entry: "pixel".into(),
+    });
+    let r = apply(&bank, &master, &[&swap_in, &exclude_swapped]).unwrap();
+    assert!(!on(&r, "tidepool") && !on(&r, "pixel"));
+
+    let swap_back = mk(Op::SwapEntry {
+        out: "pixel".into(),
+        entry: "tidepool".into(),
+        bullets: vec![],
+    });
+    let edit_returned = mk(Op::Set {
+        line: "tidepool.1".into(),
+        text: "Back on page".into(),
+    });
+    let r = apply(&bank, &master, &[&swap_in, &swap_back, &edit_returned]).unwrap();
+    assert!(on(&r, "tidepool") && !on(&r, "pixel"));
+    assert_eq!(bullet(&r, "tidepool.1").text, "Back on page");
+}
+
+#[test]
+fn cut_note_subtitle_exclude_group_and_section_and_edit_added_bullet() {
+    let (bank, master) = setup();
+    let mk = |op: Op| {
+        Change::new(
+            op,
+            Origin::Yours,
+            String::new(),
+            vec![],
+            String::new(),
+            1,
+            "x".into(),
+        )
+    };
+    let cut_note = mk(Op::Cut {
+        bullet: "state-u#1".into(),
+    });
+    let subtitle = mk(Op::Subtitle {
+        entry: "tidepool".into(),
+        text: "Rust, SQLite".into(),
+    });
+    let hide_group = mk(Op::ExcludeGroup {
+        group: "tools".into(),
+    });
+    let add = mk(Op::Add {
+        entry: "acme".into(),
+        text: "Initial added bullet".into(),
+    });
+    let edit_added = mk(Op::Set {
+        line: add.key.clone(),
+        text: "Tightened added bullet".into(),
+    });
+
+    let r = apply(
+        &bank,
+        &master,
+        &[&cut_note, &subtitle, &hide_group, &add, &edit_added],
+    )
+    .unwrap();
+    let edu = r
+        .sections
+        .iter()
+        .flat_map(|s| &s.entries)
+        .find(|e| e.id == "state-u")
+        .unwrap();
+    assert_eq!(edu.notes.len(), 1, "first note should be cut: {:?}", edu.notes);
+    assert_eq!(edu.notes[0].label, "Honors");
+    let tp = r
+        .sections
+        .iter()
+        .flat_map(|s| &s.entries)
+        .find(|e| e.id == "tidepool")
+        .unwrap();
+    assert_eq!(tp.subtitle, "Rust, SQLite");
+    assert!(
+        r.sections
+            .iter()
+            .flat_map(|s| &s.groups)
+            .all(|g| g.id != "tools")
+    );
+    assert_eq!(bullet(&r, &add.key).text, "Tightened added bullet");
+
+    let hide_sec = mk(Op::ExcludeSection {
+        section: "projects".into(),
+    });
+    let r = apply(&bank, &master, &[&hide_sec, &subtitle]).unwrap();
+    assert!(r.sections.iter().all(|s| s.id != "projects"));
+}

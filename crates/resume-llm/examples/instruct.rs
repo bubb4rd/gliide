@@ -71,6 +71,8 @@ async fn main() {
             terms: &case.terms,
             scope: &case.scope,
             confirmed: &case.confirmed,
+            layout: None,
+            history: &[],
             instruction: &case.instruction,
         };
         println!("── {} ──", case.name);

@@ -294,6 +294,9 @@ pub(crate) fn summary(c: &Change, after: Option<&str>) -> String {
         Op::Exclude { entry } => format!("exclude {entry}"),
         Op::SwapEntry { out, entry, .. } => format!("{out} ⇄ {entry}"),
         Op::Reorder { section, entries } => format!("order {section}: {}", entries.join(", ")),
+        Op::Subtitle { entry, text } => format!("subtitle {entry}: “{text}”"),
+        Op::ExcludeGroup { group } => format!("exclude skills line {group}"),
+        Op::ExcludeSection { section } => format!("exclude section {section}"),
         Op::Summary { text } => format!("summary: “{text}”"),
     }
 }

@@ -109,17 +109,20 @@
     { keys: ["Esc"], label: "Back to the field" },
   ]);
 
-  // ── The parts of the page, once per review: the composer's `@` menu and the cards' places ──
+  // ── The parts of the page: refreshed whenever the review rebuilds (swaps, includes, excludes, undo) ──
   let targets = $state<EditTargets | null>(null);
   let targetsFor: string | null = null;
+  let targetsSeq = 0;
   $effect(() => {
-    const at = review.id;
-    if (targetsFor === at) return;
-    targetsFor = at;
-    targets = null;
-    editTargets(at)
-      .then((t) => targetsFor === at && (targets = t))
-      .catch((e) => s.onerror(appError(e)));
+    const r = review;
+    if (targetsFor !== r.id) {
+      targetsFor = r.id;
+      targets = null;
+    }
+    const seq = ++targetsSeq;
+    editTargets(r.id)
+      .then((t) => seq === targetsSeq && (targets = t))
+      .catch((e) => seq === targetsSeq && s.onerror(appError(e)));
   });
 
   // ── The plan: the master's suggestions, every change that isn't one of the turns' proposals ──
@@ -148,11 +151,17 @@
     bullet: "New bullet",
     skill: "Skill",
     "remove-skill": "Remove skill",
+    "rename-skill": "Rename skill",
+    "move-skill": "Move skill",
     line: "Line",
-    cut: "Cut bullet",
+    cut: "Cut line",
+    subtitle: "Subtitle",
+    reorder: "Reorder",
     include: "From bank",
     "swap-entry": "Swap entry",
     exclude: "Leave out",
+    "exclude-group": "Hide skills line",
+    "exclude-section": "Hide section",
     summary: "Summary",
   } as const;
   const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -551,6 +560,7 @@
                           change?.target ?? editTarget(p.edit),
                           groupOf(p.key) ?? KINDS[p.edit.kind],
                           targets,
+                          p.edit.kind,
                         )}
                         {ready}
                         onmove={move}

@@ -15,12 +15,12 @@ export interface Place {
 const nameOf = (label: string) => label.split(" · ")[0] || label;
 
 /** The place of `target` (a change's line id), `group` (its group's label) standing in for what the targets don't name. */
-export function placeOf(target: string | null, group: string, targets: EditTargets | null): Place {
+export function placeOf(target: string | null, group: string, targets: EditTargets | null, op?: string): Place {
   if (target === "summary") return { main: "Summary", sub: null };
   if (target && targets) {
     const entry = (id: string) => targets.entries.find((t) => t.id === id);
     const own = entry(target);
-    if (own) return { main: nameOf(own.label), sub: "new bullet" };
+    if (own) return { main: nameOf(own.label), sub: op === "subtitle" ? "subtitle" : "new bullet" };
     const line = targets.groups.find((t) => t.id === target);
     if (line) return { main: line.label, sub: null };
     const bullet = /^(.+)\.(\d+)$/.exec(target);
@@ -33,24 +33,29 @@ export function placeOf(target: string | null, group: string, targets: EditTarge
   return { main: group, sub: null };
 }
 
-/** The line id a custom edit lands on, as `ChangeView.target` would name it. */
-export function editTarget(edit: CustomEdit): string {
+/** The line id a custom edit lands on, as `ChangeView.target` would name it (`null` for entry-level ops). */
+export function editTarget(edit: CustomEdit): string | null {
   switch (edit.kind) {
     case "bullet":
+    case "subtitle":
       return edit.entry;
     case "skill":
     case "remove-skill":
+    case "rename-skill":
+    case "exclude-group":
       return edit.group;
+    case "move-skill":
+      return edit.from;
     case "line":
       return edit.line;
     case "cut":
       return edit.bullet;
     case "include":
-      return edit.entry;
     case "swap-entry":
-      return edit.out;
     case "exclude":
-      return edit.entry;
+    case "reorder":
+    case "exclude-section":
+      return null;
     case "summary":
       return "summary";
   }

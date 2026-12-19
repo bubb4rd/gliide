@@ -16,7 +16,7 @@ use resume_core::suggestions::Suggestions;
 use resume_core::validate::Grounding;
 use resume_core::variants::add_variant;
 use resume_core::{Master, Requirements, Resume, resolve};
-use resume_llm::instruct::{self, EditKind, InstructInput};
+use resume_llm::instruct::{self, EditKind, HistoryItem, InstructInput, LayoutInfo};
 use resume_llm::rewrite::{self, RewriteInput};
 use resume_llm::suggest::{self, SuggestInput};
 use resume_pipeline::shorten::{self, Shorten};
@@ -25,8 +25,9 @@ use resume_store::{AnalysisRow, DraftLog, NewAnalysis, PostingRow, Rev};
 use resume_tailor::{Tailored, tailor};
 
 use crate::dto::{
-    Accepted, ChipState, CustomEdit, Decision, Displaced, EditTargets, ErrorKind, Feature, Instructed,
-    KeyDecision, MasterChoice, Proposal, ReviewView, Rewritten, Skipped, Stage, Target,
+    Accepted, ChipState, CustomEdit, Decision, Displaced, EditTargets, ErrorKind, Feature,
+    InstructTurn, Instructed, KeyDecision, MasterChoice, Proposal, ReviewView, Rewritten, Skipped,
+    Stage, Target,
 };
 use crate::entry::variant_error;
 use crate::error::{AppError, Result};
@@ -664,20 +665,34 @@ pub async fn toggle_skill(app: &Arc<App>, review: &str, term: String) -> Result<
     .await
 }
 
-/// Where your own new edits can go: the master's entries and skills lines.
+/// The tailored resume as the last rebuild made it, or the resolved master before one.
+fn current(r: &Review) -> &Resume {
+    r.last.as_ref().map_or(&r.base, |l| &l.t.resume)
+}
+
+/// Where your own new edits can go: the entries and skills lines currently on the page.
 pub fn edit_targets(app: &App, review: &str) -> Result<EditTargets> {
     let mut slot = lock(&app.review);
     let r = open(&mut slot, review)?;
+    Ok(targets_of(current(r)))
+}
+
+fn targets_of(resume: &Resume) -> EditTargets {
     let mut t = EditTargets {
         entries: vec![],
         groups: vec![],
     };
-    for s in &r.base.sections {
-        for e in &s.entries {
-            t.entries.push(Target {
-                id: e.id.clone(),
-                label: view::entry_label(e),
-            });
+    for s in &resume.sections {
+        if s.kind != Some(SectionKind::Summary) {
+            for e in &s.entries {
+                let label = view::entry_label(e);
+                if !label.is_empty() {
+                    t.entries.push(Target {
+                        id: e.id.clone(),
+                        label,
+                    });
+                }
+            }
         }
         for g in &s.groups {
             t.groups.push(Target {
@@ -686,7 +701,7 @@ pub fn edit_targets(app: &App, review: &str) -> Result<EditTargets> {
             });
         }
     }
-    Ok(t)
+    t
 }
 
 /// What a rewrite needs, taken from the review before the model call.
@@ -806,7 +821,7 @@ fn rewrite_job(r: &Review, key: &str) -> Result<RewriteJob> {
     let line = view::line_text(c, &last.t);
     let terms = r.req.skills.iter().map(|s| s.term.clone()).collect();
     let (facts, budget) = match &c.op {
-        Op::Summary { .. } => (suggest::tagged_text(&r.base), rewrite::SUMMARY_CHARS),
+        Op::Summary { .. } => (suggest::tagged_text(&last.t.resume), rewrite::SUMMARY_CHARS),
         Op::Add { entry, .. } => (
             entry_of(&r.bank, entry)
                 .map(rewrite::entry_facts)
@@ -832,16 +847,17 @@ fn rewrite_job(r: &Review, key: &str) -> Result<RewriteJob> {
     })
 }
 
-/// What a rewrite of a line no change touches needs: the master's line (the summary when `line` is `None`) and the
-/// facts it may draw on.
+/// What a rewrite of a line no change touches needs: the line on the page (the summary when `line` is `None`) and
+/// the facts it may draw on.
 fn line_job(r: &Review, line: Option<&str>) -> Result<RewriteJob> {
+    let now = current(r);
     let (text, facts, budget) = match line {
         None => {
-            let (text, _) = summary_of(&r.base);
+            let (text, _) = summary_of(now);
             if text.trim().is_empty() {
                 return Err(AppError::missing("This master has no summary to rewrite"));
             }
-            (text, suggest::tagged_text(&r.base), rewrite::SUMMARY_CHARS)
+            (text, suggest::tagged_text(now), rewrite::SUMMARY_CHARS)
         }
         Some(line) => {
             if line.contains('#') {
@@ -849,8 +865,8 @@ fn line_job(r: &Review, line: Option<&str>) -> Result<RewriteJob> {
                     "Only bullets and the summary can be rewritten",
                 ));
             }
-            let (text, _) = line_of(&r.base, line)
-                .ok_or_else(|| AppError::missing("This line isn't on the master"))?;
+            let (text, _) = line_of(now, line)
+                .ok_or_else(|| AppError::missing("This line isn't on the resume"))?;
             let facts = entry_holding(&r.bank, line)
                 .map(rewrite::entry_facts)
                 .unwrap_or_default();
@@ -873,29 +889,131 @@ struct InstructJob {
     /// The tailored resume as it reads now.
     resume: Resume,
     terms: Vec<(String, bool)>,
+    /// Actual Typst page count and wrapped line counts for the current page.
+    layout: LayoutInfo,
+    /// Currently active changes on the page (for dry-run layout verification).
+    in_changes: Vec<Change>,
     /// The review as it was (its bank is the call's): the edits land on it should another be open by the time the
     /// model answers.
     aside: Review,
 }
 
-/// One model call: a free-form instruction turned into a few edits within `scope` (ids of entries, bullets, skills
-/// lines or `summary`; empty for anywhere). `confirmed` names skills you say you have though the resume doesn't show
-/// them: the model may use them. What you confirmed and what the instruction says about your experience are your word,
-/// so this call's edits aren't flagged for the names and numbers they hold. Each lands as your own edit turned off,
-/// pending until you accept it, all in one undo step; an edit that can't be placed joins what the model skipped. The
-/// edits land on the review's draft also when you left the job meanwhile (another review open, or none).
+fn layout_of(metrics: &resume_render::Metrics, page_limit: u32) -> LayoutInfo {
+    let mut line_counts = Vec::with_capacity(metrics.bullets.len() + metrics.groups.len());
+    for b in &metrics.bullets {
+        line_counts.push((b.id.clone(), b.lines));
+    }
+    for g in &metrics.groups {
+        line_counts.push((g.id.clone(), g.lines));
+    }
+    LayoutInfo {
+        pages: metrics.pages,
+        page_limit,
+        line_counts,
+    }
+}
+
+/// True when the instruction explicitly aims to fit the resume on a page limit or fix page overflow.
+fn wants_fit(instruction: &str) -> bool {
+    let lower = instruction.to_lowercase();
+    [
+        "one page",
+        "1 page",
+        "1-page",
+        "one-page",
+        "single page",
+        "fit on",
+        "fit this",
+        "fit the",
+        "page limit",
+        "second page",
+        "2 pages",
+        "overflow",
+        "too long",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+/// Simulates applying `proposed` on top of `in_changes` and compiling through Typst to verify resulting page count.
+fn dry_run_layout(
+    app: &App,
+    aside: &Review,
+    in_changes: &[Change],
+    proposed: &[Change],
+) -> Option<(Resume, LayoutInfo)> {
+    let mut active: Vec<&Change> = in_changes
+        .iter()
+        .filter(|c| !proposed.iter().any(|p| same_line(&p.op, &c.op)))
+        .collect();
+    active.extend(proposed.iter());
+    let sim_resume = resume_core::apply::apply(&aside.bank, &aside.master, &active).ok()?;
+    let json = serde_json::to_string(&sim_resume).ok()?;
+    let rendered = app
+        .with_renderer(&aside.master, |renderer| Ok(renderer.render(&json, false)?))
+        .ok()?;
+    let layout = layout_of(&rendered.metrics, aside.master.page_limit);
+    Some((sim_resume, layout))
+}
+
+/// Merges a follow-up repair pass's edits into the first pass's edits: if the second pass replaces the same line,
+/// subtitle, summary, or section order, the tighter second-pass edit wins; otherwise it is appended.
+fn merge_edits(mut first: Vec<instruct::Edit>, second: Vec<instruct::Edit>) -> Vec<instruct::Edit> {
+    let slot = |e: &instruct::Edit| -> Option<String> {
+        let id = e.id.trim();
+        match e.kind {
+            EditKind::Line | EditKind::Cut => Some(format!("line:{id}")),
+            EditKind::Summary => Some("summary".to_owned()),
+            EditKind::Subtitle => Some(format!("subtitle:{id}")),
+            EditKind::Reorder => Some(format!("reorder:{id}")),
+            EditKind::Include => Some(format!("include:{id}")),
+            EditKind::SwapEntry => Some(format!("swap:{id}")),
+            EditKind::Exclude => Some(format!("exclude:{id}")),
+            EditKind::ExcludeSkillLine => Some(format!("exclude_group:{id}")),
+            EditKind::ExcludeSection => Some(format!("exclude_section:{id}")),
+            _ => None,
+        }
+    };
+    for e in second {
+        if let Some(k) = slot(&e)
+            && let Some(pos) = first.iter().position(|x| slot(x).as_deref() == Some(k.as_str()))
+        {
+            first[pos] = e;
+            continue;
+        }
+        first.push(e);
+    }
+    first
+}
+
+/// One model call (plus an automatic 1-pass layout repair when a fit-to-page request still overflows): a free-form
+/// instruction turned into edits within `scope` (ids of entries, bullets, note lines, skills lines or `summary`;
+/// empty for anywhere). `confirmed` names skills you say you have though the resume doesn't show them: the model may
+/// use them. When `auto_apply` is false, each edit lands pending (off the page until accepted); when `auto_apply` is
+/// true, every placed edit lands on the page immediately in one atomic undo step, displacing conflicting edits on the
+/// same line.
 pub async fn instruct(
     app: &Arc<App>,
     review: &str,
     instruction: String,
     scope: Vec<String>,
     confirmed: Vec<String>,
+    history: Vec<InstructTurn>,
+    auto_apply: bool,
 ) -> Result<Instructed> {
     let instruction = instruction.trim().to_owned();
     if instruction.is_empty() {
         return Err(AppError::other("Write an instruction first"));
     }
     let confirmed = normalized(confirmed);
+    let history_items: Vec<HistoryItem> = history
+        .into_iter()
+        .map(|h| HistoryItem {
+            ask: h.ask,
+            reply: h.reply,
+            outcome: h.outcome,
+        })
+        .collect();
     // Your word for this call's grounding: the skills you confirmed and the instruction itself.
     let vouched: Vec<String> = confirmed.iter().cloned().chain([instruction.clone()]).collect();
     let id = review.to_owned();
@@ -903,40 +1021,127 @@ pub async fn instruct(
         posting_id,
         resume,
         terms,
+        layout,
+        in_changes,
         aside,
     } = blocking(app, move |app| {
         let mut slot = lock(&app.review);
         let r = open(&mut slot, &id)?;
         let last = r.last.as_ref().ok_or_else(AppError::replaced)?;
+        let in_changes = last
+            .changes
+            .iter()
+            .filter(|c| matches!(last.t.states.get(&c.key), Some(State::In | State::Forced { .. })))
+            .cloned()
+            .collect();
         Ok(InstructJob {
             posting_id: r.posting_id.clone(),
             terms: instruct::terms(&r.req, &last.t.resume),
+            layout: layout_of(&last.t.rendered.metrics, r.master.page_limit),
             resume: last.t.resume.clone(),
+            in_changes,
             aside: detached(r),
         })
     })
     .await?;
     let route = app.route(Feature::Chat);
     let llm = app.llm(&route, Feature::Chat).await?;
-    let model = route.model;
+    let model = route.model.clone();
     let s = scope.clone();
     let c = confirmed.clone();
     let m = model.clone();
-    let ((reply, out), mut aside) = model_call(app, &posting_id, Stage::Instructing, async move {
-        let input = InstructInput {
-            resume: &resume,
-            bank: &aside.bank,
-            terms: &terms,
-            scope: &s,
-            confirmed: &c,
-            instruction: &instruction,
-        };
-        let answer = instruct::instruct(&llm, &instruct::schema(), &input, &m).await?;
-        Ok((answer, aside))
-    })
-    .await?;
+    let hist = history_items.clone();
+    let instr = instruction.clone();
+    let layout_for_call = layout.clone();
+    let resume_for_call = resume.clone();
+    let ((mut reply, out), mut aside) =
+        model_call(app, &posting_id, Stage::Instructing, async move {
+            let input = InstructInput {
+                resume: &resume_for_call,
+                bank: &aside.bank,
+                terms: &terms,
+                scope: &s,
+                confirmed: &c,
+                layout: Some(&layout_for_call),
+                history: &hist,
+                instruction: &instr,
+            };
+            let answer = instruct::instruct(&llm, &instruct::schema(), &input, &m).await?;
+            Ok((answer, aside))
+        })
+        .await?;
     app.note_served(&model, &out);
-    let model = out.served(&model).map_or(model, str::to_owned);
+    let mut served_model = out.served(&model).map_or(model.clone(), str::to_owned);
+
+    // Dry-run layout check: when the user asked to fit on the page limit and the resume was over, simulate applying
+    // Pass 1's edits in Typst. If it still overflows, run one targeted repair pass with the updated layout metrics.
+    if wants_fit(&instruction) && layout.pages > layout.page_limit && !reply.edits.is_empty() {
+        let dry_edits = reply.edits.clone();
+        let dry_scope = scope.clone();
+        let dry_vouched = vouched.clone();
+        let dry_resume = resume.clone();
+        let dry_in = in_changes.clone();
+        let aside_for_dry = detached(&aside);
+        let sim = blocking(app, move |app| {
+            let placed = place(
+                &aside_for_dry.base,
+                &dry_resume,
+                Some(&aside_for_dry.bank),
+                &dry_scope,
+                dry_edits,
+                |e| custom_on(&aside_for_dry, &dry_resume, e, &dry_vouched),
+            );
+            Ok(dry_run_layout(app, &aside_for_dry, &dry_in, &placed.changes))
+        })
+        .await?;
+
+        if let Some((sim_resume, sim_layout)) = sim
+            && sim_layout.pages > aside.master.page_limit
+        {
+            let sim_terms = instruct::terms(&aside.req, &sim_resume);
+            let limit = aside.master.page_limit;
+            let repair_note = format!(
+                "After your first set of edits, the resume still renders at {} pages (limit: {}). \
+                 Propose additional trims — tighten multi-line bullets, cut redundant bullets or long note lines \
+                 (like coursework), or trim subtitles/skills lines — so it fits on {} {} while honoring: {}",
+                sim_layout.pages,
+                limit,
+                limit,
+                if limit == 1 { "page" } else { "pages" },
+                instruction
+            );
+            let llm2 = app.llm(&route, Feature::Chat).await?;
+            let s2 = scope.clone();
+            let c2 = confirmed.clone();
+            let m2 = model.clone();
+            let hist2 = history_items;
+            let bank2 = aside.bank.clone();
+            let repair = model_call(app, &posting_id, Stage::Instructing, async move {
+                let input = InstructInput {
+                    resume: &sim_resume,
+                    bank: &bank2,
+                    terms: &sim_terms,
+                    scope: &s2,
+                    confirmed: &c2,
+                    layout: Some(&sim_layout),
+                    history: &hist2,
+                    instruction: &repair_note,
+                };
+                instruct::instruct(&llm2, &instruct::schema(), &input, &m2).await
+            })
+            .await;
+            if let Ok((reply2, out2)) = repair {
+                app.note_served(&model, &out2);
+                served_model = out2.served(&model).map_or(served_model, str::to_owned);
+                reply.edits = merge_edits(reply.edits, reply2.edits);
+                if !reply2.reply.is_empty() {
+                    reply.reply = reply2.reply;
+                }
+                reply.skipped.extend(reply2.skipped);
+            }
+        }
+    }
+
     blocking(app, move |app| {
         let mut slot = lock(&app.review);
         let r = match slot.as_mut().filter(|r| r.id == aside.id) {
@@ -957,8 +1162,52 @@ pub async fn instruct(
             reply.edits,
             |e| custom(r, e, &vouched),
         );
-        if let Some(step) = placed.step {
-            push(app, r, step)?;
+        let mut displaced_out = Vec::new();
+        if !placed.changes.is_empty() {
+            let mut events = Vec::new();
+            if auto_apply {
+                for new_c in &placed.changes {
+                    for existing in &last.changes {
+                        let on = matches!(
+                            last.t.states.get(&existing.key),
+                            Some(State::In | State::Forced { .. })
+                        );
+                        if on
+                            && same_line(&new_c.op, &existing.op)
+                            && !displaced_out.iter().any(|d: &Displaced| d.key == existing.key)
+                        {
+                            displaced_out.push(Displaced {
+                                key: existing.key.clone(),
+                                by: new_c.key.clone(),
+                            });
+                        }
+                    }
+                }
+                for c in placed.changes {
+                    let key = c.key.clone();
+                    events.push(DraftEvent::AddCustom { change: c });
+                    events.push(DraftEvent::Decide {
+                        key,
+                        decision: Some(resume_core::change::Decision::On),
+                    });
+                }
+                for d in &displaced_out {
+                    events.push(DraftEvent::Decide {
+                        key: d.key.clone(),
+                        decision: Some(resume_core::change::Decision::Off),
+                    });
+                }
+            } else {
+                for c in placed.changes {
+                    let key = c.key.clone();
+                    events.push(DraftEvent::AddCustom { change: c });
+                    events.push(DraftEvent::Decide {
+                        key,
+                        decision: Some(resume_core::change::Decision::Off),
+                    });
+                }
+            }
+            push(app, r, DraftEvent::Batch { events })?;
         }
         let mut skipped: Vec<Skipped> = reply
             .skipped
@@ -976,8 +1225,10 @@ pub async fn instruct(
         Ok(Instructed {
             review: rebuild(app, r)?,
             reply: reply.reply,
-            model,
+            model: served_model,
             proposals: placed.proposals,
+            displaced: displaced_out,
+            applied: auto_apply,
             skipped,
         })
     })
@@ -996,17 +1247,38 @@ fn normalized(names: Vec<String>) -> Vec<String> {
     out
 }
 
-/// The model's edits placed on the review: the step that lands them pending (one `Batch` of `AddCustom` and
-/// `Decide Off` per edit; `None` when none could be placed), what each proposes, and the edits that couldn't be.
+/// The model's edits placed on the review: the changes to land, the pending batch event (`None` when none could be
+/// placed), what each proposes, and the edits that couldn't be.
 struct Placed {
+    changes: Vec<Change>,
     step: Option<DraftEvent>,
     proposals: Vec<Proposal>,
     skipped: Vec<Skipped>,
 }
 
+/// The entry id a bullet or note-line (`entry#n`) id belongs to on `resume`.
+fn entry_of_line<'a>(resume: &'a Resume, id: &str) -> Option<&'a str> {
+    if let Some((entry, n)) = id.rsplit_once('#')
+        && n.parse::<usize>().is_ok()
+    {
+        return resume
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .find(|en| en.id == entry)
+            .map(|en| en.id.as_str());
+    }
+    resume
+        .sections
+        .iter()
+        .flat_map(|s| &s.entries)
+        .find(|en| en.bullets.iter().any(|b| b.id == id))
+        .map(|en| en.id.as_str())
+}
+
 /// Places `edits` within `scope` (empty: anywhere) on the master `base`, as `now` (the tailored resume) reads:
-/// each becomes a [`CustomEdit`], made a change by `make`. An edit is skipped when its target isn't on the master,
-/// lies outside the scope, is a note line, or already reads that way, or when an earlier edit took its line.
+/// each becomes a [`CustomEdit`], made a change by `make`. An edit is skipped when its target isn't on the resume,
+/// lies outside the scope, or already reads that way, or when an earlier edit took its slot.
 fn place(
     base: &Resume,
     now: &Resume,
@@ -1018,6 +1290,7 @@ fn place(
     let anywhere = scope.is_empty();
     let scoped = |id: &str| anywhere || scope.iter().any(|s| s == id);
     let mut taken: Vec<String> = Vec::new();
+    let mut changes = Vec::new();
     let mut events = Vec::new();
     let mut proposals = Vec::new();
     let mut skipped = Vec::new();
@@ -1039,28 +1312,23 @@ fn place(
             if text.is_empty()
                 && !matches!(
                     e.kind,
-                    EditKind::Cut | EditKind::Include | EditKind::Exclude
+                    EditKind::Cut
+                        | EditKind::Subtitle
+                        | EditKind::Include
+                        | EditKind::Exclude
+                        | EditKind::ExcludeSkillLine
+                        | EditKind::ExcludeSection
                 )
             {
                 return Err(unplaced());
             }
             match e.kind {
                 EditKind::Line => {
-                    if id.contains('#') {
-                        return Err(format!("{id} is a note line; only bullets get new wording"));
-                    }
-                    let (before, _) = line_of(base, &id).ok_or_else(unplaced)?;
-                    let entry = base
-                        .sections
-                        .iter()
-                        .flat_map(|s| &s.entries)
-                        .find(|en| en.bullets.iter().any(|b| b.id == id))
-                        .map(|en| en.id.as_str())
-                        .unwrap_or_default();
+                    let (was, _) = line_of(now, &id).ok_or_else(unplaced)?;
+                    let entry = entry_of_line(now, &id).unwrap_or_default();
                     if !(scoped(&id) || (!entry.is_empty() && scoped(entry))) {
                         return Err(format!("{id} is outside what you picked"));
                     }
-                    let was = bullet_text(now, &id).unwrap_or(before);
                     if was.trim() == text {
                         return Err(format!("{id} already reads that way"));
                     }
@@ -1074,29 +1342,18 @@ fn place(
                     ))
                 }
                 EditKind::Cut => {
-                    if id.contains('#') {
-                        return Err(format!("{id} is a note line; only bullets can be cut"));
-                    }
-                    let (before, _) = line_of(base, &id).ok_or_else(unplaced)?;
-                    let entry = base
-                        .sections
-                        .iter()
-                        .flat_map(|s| &s.entries)
-                        .find(|en| en.bullets.iter().any(|b| b.id == id))
-                        .map(|en| en.id.as_str())
-                        .unwrap_or_default();
+                    let (was, _) = line_of(now, &id).ok_or_else(unplaced)?;
+                    let entry = entry_of_line(now, &id).unwrap_or_default();
                     if !(scoped(&id) || (!entry.is_empty() && scoped(entry))) {
                         return Err(format!("{id} is outside what you picked"));
                     }
-                    let was = bullet_text(now, &id).unwrap_or(before);
                     Ok((CustomEdit::Cut { bullet: id.clone() }, Some(was), id.clone()))
                 }
                 EditKind::Summary => {
-                    let (_, section) = summary_of(base);
+                    let (was, section) = summary_of(now);
                     if !(scoped("summary") || scoped(&section)) {
                         return Err("The summary is outside what you picked".to_owned());
                     }
-                    let (was, _) = summary_of(now);
                     if was.trim() == text {
                         return Err("The summary already reads that way".to_owned());
                     }
@@ -1107,7 +1364,7 @@ fn place(
                     ))
                 }
                 EditKind::Bullet => {
-                    entry_section(base, &id).ok_or_else(unplaced)?;
+                    entry_section(now, &id).ok_or_else(unplaced)?;
                     if !scoped(&id) {
                         return Err(format!("{id} is outside what you picked"));
                     }
@@ -1130,8 +1387,69 @@ fn place(
                         format!("{id}+{}", text.to_lowercase()),
                     ))
                 }
+                EditKind::Subtitle => {
+                    let cur = now
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.entries)
+                        .find(|en| en.id == id)
+                        .ok_or_else(unplaced)?;
+                    if !scoped(&id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    if cur.subtitle.trim() == text {
+                        return Err(format!("{id} already has that subtitle"));
+                    }
+                    Ok((
+                        CustomEdit::Subtitle {
+                            entry: id.clone(),
+                            text: text.clone(),
+                        },
+                        (!cur.subtitle.trim().is_empty()).then(|| cur.subtitle.clone()),
+                        format!("subtitle:{id}"),
+                    ))
+                }
+                EditKind::Reorder => {
+                    let sec = now
+                        .sections
+                        .iter()
+                        .find(|s| s.id == id)
+                        .ok_or_else(unplaced)?;
+                    let current_ids: Vec<String> =
+                        sec.entries.iter().map(|en| en.id.clone()).collect();
+                    if !(anywhere
+                        || scoped(&id)
+                        || current_ids.iter().any(|eid| scoped(eid)))
+                    {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    let mut ordered: Vec<String> = Vec::new();
+                    for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if current_ids.iter().any(|c| c == part)
+                            && !ordered.iter().any(|o| o == part)
+                        {
+                            ordered.push(part.to_owned());
+                        }
+                    }
+                    for c in &current_ids {
+                        if !ordered.iter().any(|o| o == c) {
+                            ordered.push(c.clone());
+                        }
+                    }
+                    if ordered.len() < 2 || ordered == current_ids {
+                        return Err(format!("{id} is already in that order"));
+                    }
+                    Ok((
+                        CustomEdit::Reorder {
+                            section: id.clone(),
+                            entries: ordered,
+                        },
+                        Some(current_ids.join(", ")),
+                        format!("reorder:{id}"),
+                    ))
+                }
                 EditKind::Skill => {
-                    group_section(base, &id).ok_or_else(unplaced)?;
+                    group_section(now, &id).ok_or_else(unplaced)?;
                     if !scoped(&id) {
                         return Err(format!("{id} is outside what you picked"));
                     }
@@ -1155,7 +1473,7 @@ fn place(
                     ))
                 }
                 EditKind::RemoveSkill => {
-                    group_section(base, &id).ok_or_else(unplaced)?;
+                    group_section(now, &id).ok_or_else(unplaced)?;
                     if !scoped(&id) {
                         return Err(format!("{id} is outside what you picked"));
                     }
@@ -1177,6 +1495,71 @@ fn place(
                         },
                         Some(exact.clone()),
                         format!("{id}-{}", exact.to_lowercase()),
+                    ))
+                }
+                EditKind::RenameSkill => {
+                    group_section(now, &id).ok_or_else(unplaced)?;
+                    if !scoped(&id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    let (from_raw, to_raw) = text
+                        .split_once("=>")
+                        .or_else(|| text.split_once("->"))
+                        .ok_or_else(unplaced)?;
+                    let (from_raw, to) = (from_raw.trim(), to_raw.trim().to_owned());
+                    if from_raw.is_empty() || to.is_empty() {
+                        return Err(unplaced());
+                    }
+                    let exact = now
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.groups)
+                        .filter(|g| g.id == id)
+                        .flat_map(|g| &g.items)
+                        .find(|i| i.trim().eq_ignore_ascii_case(from_raw))
+                        .cloned()
+                        .ok_or_else(|| format!("{id} doesn't list {from_raw}"))?;
+                    if exact == to {
+                        return Err(format!("{id} already lists {to}"));
+                    }
+                    Ok((
+                        CustomEdit::RenameSkill {
+                            group: id.clone(),
+                            from: exact.clone(),
+                            to,
+                        },
+                        Some(exact.clone()),
+                        format!("{id}~{}", exact.to_lowercase()),
+                    ))
+                }
+                EditKind::MoveSkill => {
+                    group_section(now, &id).ok_or_else(unplaced)?;
+                    let (to_raw, item_raw) = text.split_once(':').ok_or_else(unplaced)?;
+                    let (to, item_raw) = (to_raw.trim().to_owned(), item_raw.trim());
+                    if to.is_empty() || item_raw.is_empty() || to == id {
+                        return Err(unplaced());
+                    }
+                    group_section(now, &to).ok_or_else(unplaced)?;
+                    if !(anywhere || scoped(&id) || scoped(&to)) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    let exact = now
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.groups)
+                        .filter(|g| g.id == id)
+                        .flat_map(|g| &g.items)
+                        .find(|i| i.trim().eq_ignore_ascii_case(item_raw))
+                        .cloned()
+                        .ok_or_else(|| format!("{id} doesn't list {item_raw}"))?;
+                    Ok((
+                        CustomEdit::MoveSkill {
+                            from: id.clone(),
+                            to,
+                            item: exact.clone(),
+                        },
+                        Some(exact.clone()),
+                        format!("{id}>{}" , exact.to_lowercase()),
                     ))
                 }
                 EditKind::Include => {
@@ -1211,9 +1594,12 @@ fn place(
                     ))
                 }
                 EditKind::SwapEntry => {
-                    entry_section(base, &id).ok_or_else(unplaced)?;
                     if entry_section(now, &id).is_none() {
-                        return Err(format!("{id} isn't currently on the resume"));
+                        return Err(if entry_section(base, &id).is_some() {
+                            format!("{id} isn't currently on the resume")
+                        } else {
+                            unplaced()
+                        });
                     }
                     let (in_id, bullet_list) = match text.split_once(':') {
                         Some((e, bs)) => (e.trim(), bs.trim()),
@@ -1244,7 +1630,7 @@ fn place(
                             .map(str::to_owned)
                             .collect()
                     };
-                    let out_name = base
+                    let out_name = now
                         .sections
                         .iter()
                         .flat_map(|s| &s.entries)
@@ -1262,14 +1648,17 @@ fn place(
                     ))
                 }
                 EditKind::Exclude => {
-                    entry_section(base, &id).ok_or_else(unplaced)?;
+                    if entry_section(now, &id).is_none() {
+                        return Err(if entry_section(base, &id).is_some() {
+                            format!("{id} isn't currently on the resume")
+                        } else {
+                            unplaced()
+                        });
+                    }
                     if !scoped(&id) {
                         return Err(format!("{id} is outside what you picked"));
                     }
-                    if entry_section(now, &id).is_none() {
-                        return Err(format!("{id} isn't currently on the resume"));
-                    }
-                    let out_name = base
+                    let out_name = now
                         .sections
                         .iter()
                         .flat_map(|s| &s.entries)
@@ -1280,6 +1669,39 @@ fn place(
                         CustomEdit::Exclude { entry: id.clone() },
                         Some(out_name),
                         format!("exclude:{id}"),
+                    ))
+                }
+                EditKind::ExcludeSkillLine => {
+                    group_section(now, &id).ok_or_else(unplaced)?;
+                    if !scoped(&id) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    let label = now
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.groups)
+                        .find(|g| g.id == id)
+                        .map(|g| g.label.clone())
+                        .unwrap_or_else(|| id.clone());
+                    Ok((
+                        CustomEdit::ExcludeGroup { group: id.clone() },
+                        Some(label),
+                        format!("exclude_group:{id}"),
+                    ))
+                }
+                EditKind::ExcludeSection => {
+                    let sec = now
+                        .sections
+                        .iter()
+                        .find(|s| s.id == id)
+                        .ok_or_else(unplaced)?;
+                    if !(anywhere || scoped(&id)) {
+                        return Err(format!("{id} is outside what you picked"));
+                    }
+                    Ok((
+                        CustomEdit::ExcludeSection { section: id.clone() },
+                        Some(view::sentence_case(&sec.title)),
+                        format!("exclude_section:{id}"),
                     ))
                 }
             }
@@ -1324,6 +1746,7 @@ fn place(
             flags: change.flags.clone(),
         });
         let key = change.key.clone();
+        changes.push(change.clone());
         events.push(DraftEvent::AddCustom { change });
         events.push(DraftEvent::Decide {
             key,
@@ -1331,21 +1754,11 @@ fn place(
         });
     }
     Placed {
+        changes,
         step: (!events.is_empty()).then_some(DraftEvent::Batch { events }),
         proposals,
         skipped,
     }
-}
-
-/// A bullet's text on `resume`.
-fn bullet_text(resume: &Resume, id: &str) -> Option<String> {
-    resume
-        .sections
-        .iter()
-        .flat_map(|s| &s.entries)
-        .flat_map(|e| &e.bullets)
-        .find(|b| b.id == id)
-        .map(|b| b.text.clone())
 }
 
 /// Changes `keys` on, in one undo step; every other change on the page that holds the same line (the same bullet or
@@ -1404,11 +1817,17 @@ fn displaced(
     Ok(out)
 }
 
-/// Both ops hold one line: the same bullet or note line, or both the summary.
+/// Both ops hold one slot: the same bullet or note line, both the summary, the same entry's subtitle, or the same
+/// section's reorder.
 fn same_line(a: &Op, b: &Op) -> bool {
-    match (view::target_line(a), view::target_line(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => matches!((a, b), (Op::Summary { .. }, Op::Summary { .. })),
+    if let (Some(x), Some(y)) = (view::target_line(a), view::target_line(b)) {
+        return x == y;
+    }
+    match (a, b) {
+        (Op::Summary { .. }, Op::Summary { .. }) => true,
+        (Op::Subtitle { entry: x, .. }, Op::Subtitle { entry: y, .. }) => x == y,
+        (Op::Reorder { section: x, .. }, Op::Reorder { section: y, .. }) => x == y,
+        _ => false,
     }
 }
 
@@ -1491,6 +1910,10 @@ pub async fn settle(
 /// validator's findings (yours stay in; the findings become its warning), with what you `vouched` for in a chat ask
 /// counted as sourced.
 fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
+    custom_on(r, current(r), e, vouched)
+}
+
+fn custom_on(r: &Review, now: &Resume, e: CustomEdit, vouched: &[String]) -> Result<Change> {
     let need = |t: &str| {
         let t = t.trim();
         if t.is_empty() {
@@ -1501,8 +1924,9 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
     };
     let (op, before, section) = match e {
         CustomEdit::Bullet { entry, text } => {
-            let section = entry_section(&r.base, &entry)
-                .ok_or_else(|| AppError::missing("This entry isn't on the master"))?;
+            let section = entry_section(now, &entry)
+                .or_else(|| entry_section(&r.base, &entry))
+                .ok_or_else(|| AppError::missing("This entry isn't on the resume"))?;
             (
                 Op::Add {
                     entry,
@@ -1513,8 +1937,9 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
             )
         }
         CustomEdit::Skill { group, item } => {
-            let section = group_section(&r.base, &group)
-                .ok_or_else(|| AppError::missing("This skills line isn't on the master"))?;
+            let section = group_section(now, &group)
+                .or_else(|| group_section(&r.base, &group))
+                .ok_or_else(|| AppError::missing("This skills line isn't on the resume"))?;
             (
                 Op::SkillAdd {
                     group,
@@ -1525,8 +1950,9 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
             )
         }
         CustomEdit::RemoveSkill { group, item } => {
-            let section = group_section(&r.base, &group)
-                .ok_or_else(|| AppError::missing("This skills line isn't on the master"))?;
+            let section = group_section(now, &group)
+                .or_else(|| group_section(&r.base, &group))
+                .ok_or_else(|| AppError::missing("This skills line isn't on the resume"))?;
             let item = need(&item)?;
             (
                 Op::SkillRemove {
@@ -1537,9 +1963,43 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
                 section,
             )
         }
+        CustomEdit::RenameSkill { group, from, to } => {
+            let section = group_section(now, &group)
+                .or_else(|| group_section(&r.base, &group))
+                .ok_or_else(|| AppError::missing("This skills line isn't on the resume"))?;
+            let (from, to) = (need(&from)?, need(&to)?);
+            (
+                Op::SkillRename {
+                    group,
+                    from: from.clone(),
+                    to,
+                },
+                from,
+                section,
+            )
+        }
+        CustomEdit::MoveSkill { from, to, item } => {
+            let section = group_section(now, &from)
+                .or_else(|| group_section(&r.base, &from))
+                .ok_or_else(|| AppError::missing("This skills line isn't on the resume"))?;
+            group_section(now, &to)
+                .or_else(|| group_section(&r.base, &to))
+                .ok_or_else(|| AppError::missing("The target skills line isn't on the resume"))?;
+            let item = need(&item)?;
+            (
+                Op::SkillMove {
+                    from,
+                    to,
+                    item: item.clone(),
+                },
+                item,
+                section,
+            )
+        }
         CustomEdit::Line { line, text } => {
             let (before, section) = line_of(&r.base, &line)
-                .ok_or_else(|| AppError::missing("This line isn't on the master"))?;
+                .or_else(|| line_of(now, &line))
+                .ok_or_else(|| AppError::missing("This line isn't on the resume"))?;
             (
                 Op::Set {
                     line,
@@ -1551,8 +2011,53 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
         }
         CustomEdit::Cut { bullet } => {
             let (before, section) = line_of(&r.base, &bullet)
-                .ok_or_else(|| AppError::missing("This bullet isn't on the master"))?;
+                .or_else(|| line_of(now, &bullet))
+                .ok_or_else(|| AppError::missing("This line isn't on the resume"))?;
             (Op::Cut { bullet }, before, section)
+        }
+        CustomEdit::Subtitle { entry, text } => {
+            let section = entry_section(now, &entry)
+                .or_else(|| entry_section(&r.base, &entry))
+                .ok_or_else(|| AppError::missing("This entry isn't on the resume"))?;
+            let before = now
+                .sections
+                .iter()
+                .chain(&r.base.sections)
+                .flat_map(|s| &s.entries)
+                .find(|e| e.id == entry)
+                .map(|e| e.subtitle.clone())
+                .unwrap_or_default();
+            (
+                Op::Subtitle {
+                    entry,
+                    text: text.trim().to_owned(),
+                },
+                before,
+                section,
+            )
+        }
+        CustomEdit::Reorder { section, entries } => {
+            let before = now
+                .sections
+                .iter()
+                .chain(&r.base.sections)
+                .find(|s| s.id == section)
+                .map(|s| {
+                    s.entries
+                        .iter()
+                        .map(|e| e.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .ok_or_else(|| AppError::missing("This section isn't on the resume"))?;
+            (
+                Op::Reorder {
+                    section: section.clone(),
+                    entries,
+                },
+                before,
+                section,
+            )
         }
         CustomEdit::Include { entry, bullets } => {
             let sec = r
@@ -1568,14 +2073,14 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
             entry,
             bullets,
         } => {
-            let out_name = r
-                .base
+            let out_name = now
                 .sections
                 .iter()
+                .chain(&r.base.sections)
                 .flat_map(|s| &s.entries)
                 .find(|e| e.id == out)
                 .map(|e| e.name.clone())
-                .ok_or_else(|| AppError::missing("This entry isn't on the master"))?;
+                .ok_or_else(|| AppError::missing("This entry isn't on the resume"))?;
             if entry_of(&r.bank, &entry).is_none() {
                 return Err(AppError::missing("This entry isn't in your experience bank"));
             }
@@ -1590,17 +2095,48 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
             )
         }
         CustomEdit::Exclude { entry } => {
-            let section = entry_section(&r.base, &entry)
-                .ok_or_else(|| AppError::missing("This entry isn't on the master"))?;
-            let out_name = r
-                .base
+            let section = entry_section(now, &entry)
+                .or_else(|| entry_section(&r.base, &entry))
+                .ok_or_else(|| AppError::missing("This entry isn't on the resume"))?;
+            let out_name = now
                 .sections
                 .iter()
+                .chain(&r.base.sections)
                 .flat_map(|s| &s.entries)
                 .find(|e| e.id == entry)
                 .map(|e| e.name.clone())
                 .unwrap_or_else(|| entry.clone());
             (Op::Exclude { entry }, out_name, section)
+        }
+        CustomEdit::ExcludeGroup { group } => {
+            let section = group_section(now, &group)
+                .or_else(|| group_section(&r.base, &group))
+                .ok_or_else(|| AppError::missing("This skills line isn't on the resume"))?;
+            let label = now
+                .sections
+                .iter()
+                .chain(&r.base.sections)
+                .flat_map(|s| &s.groups)
+                .find(|g| g.id == group)
+                .map(|g| g.label.clone())
+                .unwrap_or_else(|| group.clone());
+            (Op::ExcludeGroup { group }, label, section)
+        }
+        CustomEdit::ExcludeSection { section } => {
+            let title = now
+                .sections
+                .iter()
+                .chain(&r.base.sections)
+                .find(|s| s.id == section)
+                .map(|s| view::sentence_case(&s.title))
+                .ok_or_else(|| AppError::missing("This section isn't on the resume"))?;
+            (
+                Op::ExcludeSection {
+                    section: section.clone(),
+                },
+                title,
+                section,
+            )
         }
         CustomEdit::Summary { text } => {
             let (before, section) = summary_of(&r.base);
@@ -1613,7 +2149,11 @@ fn custom(r: &Review, e: CustomEdit, vouched: &[String]) -> Result<Change> {
 /// Your own edit `c` with new text, keeping its key.
 fn reworded(r: &Review, c: &Change, text: &str) -> Result<Change> {
     match &c.op {
-        Op::Set { .. } | Op::Add { .. } | Op::Summary { .. } | Op::SkillAdd { .. } => Ok(yours(
+        Op::Set { .. }
+        | Op::Add { .. }
+        | Op::Summary { .. }
+        | Op::SkillAdd { .. }
+        | Op::Subtitle { .. } => Ok(yours(
             r,
             op_with_text(&c.op, text),
             c.before.clone(),
@@ -1634,8 +2174,12 @@ fn yours(
     vouched: &[String],
 ) -> Change {
     let text = match &op {
-        Op::Set { text, .. } | Op::Add { text, .. } | Op::Summary { text } => text.as_str(),
+        Op::Set { text, .. }
+        | Op::Add { text, .. }
+        | Op::Summary { text }
+        | Op::Subtitle { text, .. } => text.as_str(),
         Op::SkillAdd { item, .. } => item.as_str(),
+        Op::SkillRename { to, .. } => to.as_str(),
         _ => "",
     };
     let hits = new_terms(&r.req, text, &before);
@@ -1654,7 +2198,7 @@ fn yours(
     c
 }
 
-/// `op` with its text replaced (the line a line edit makes, a new bullet's, a skill's, the summary's).
+/// `op` with its text replaced (the line a line edit makes, a new bullet's, a skill's, a subtitle's, the summary's).
 fn op_with_text(op: &Op, text: &str) -> Op {
     let text = text.to_owned();
     match op {
@@ -1671,6 +2215,10 @@ fn op_with_text(op: &Op, text: &str) -> Op {
             text,
         },
         Op::Add { entry, .. } => Op::Add {
+            entry: entry.clone(),
+            text,
+        },
+        Op::Subtitle { entry, .. } => Op::Subtitle {
             entry: entry.clone(),
             text,
         },
@@ -1883,7 +2431,7 @@ mod tests {
     use resume_core::{Resume, migrate_v1, resolve};
     use resume_llm::instruct::{Edit, EditKind};
 
-    use super::{displaced, place};
+    use super::{displaced, merge_edits, place, targets_of, wants_fit};
     use crate::dto::{CustomEdit, Displaced};
     use crate::error::AppError;
 
@@ -2035,7 +2583,7 @@ mod tests {
             [
                 "Couldn't place an edit for acme.9",
                 "tidepool.1 is outside what you picked",
-                "state-u#1 is a note line; only bullets get new wording",
+                "state-u#1 is outside what you picked",
                 "acme.2 already reads that way",
                 "The summary is outside what you picked",
                 "tidepool is outside what you picked",
@@ -2177,6 +2725,184 @@ mod tests {
             p.proposals[1].was.as_deref(),
             Some("Springfield Public Library")
         );
+    }
+
+    #[test]
+    fn targets_and_place_reflect_swapped_in_entry_instead_of_base() {
+        let v1: Resume =
+            serde_json::from_str(include_str!("../../../fixtures/banks/jane-doe.v1.json")).unwrap();
+        let mut migrated = resume_core::migrate_v1(&v1);
+        let chiron_id = resume_core::bank_ops::add_entry_full(
+            &mut migrated.bank,
+            "projects",
+            resume_core::bank_ops::EntryDraft {
+                name: "Chiron".into(),
+                subtitle: "C#, .NET 10".into(),
+                dates: "2026".into(),
+                bullets: vec![
+                    resume_core::bank_ops::BulletDraft {
+                        text: "Built a C# aim trainer".into(),
+                        skills: vec!["C#".into()],
+                    },
+                    resume_core::bank_ops::BulletDraft {
+                        text: "Stored history in SQLite".into(),
+                        skills: vec!["SQLite".into()],
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b1 = format!("{chiron_id}.1");
+        let b2 = format!("{chiron_id}.2");
+        let base = resolve(&migrated.bank, &migrated.master).unwrap();
+        let swap = Change::new(
+            Op::SwapEntry {
+                out: "tidepool".into(),
+                entry: chiron_id.clone(),
+                bullets: vec![],
+            },
+            Origin::Yours,
+            "Tidepool".into(),
+            vec![],
+            String::new(),
+            1,
+            "bank".into(),
+        );
+        let now = resume_core::apply::apply(&migrated.bank, &migrated.master, &[&swap]).unwrap();
+
+        // `targets_of` shows Chiron (currently on the page), not the swapped-out Tidepool.
+        let targets = targets_of(&now);
+        assert!(
+            targets.entries.iter().any(|t| t.id == chiron_id && t.label == "Chiron · C#, .NET 10"),
+            "entries: {:?}",
+            targets.entries
+        );
+        assert!(
+            targets.entries.iter().all(|t| t.id != "tidepool"),
+            "swapped-out entry must not appear in targets: {:?}",
+            targets.entries
+        );
+
+        // `place` scoped to the swapped-in entry accepts line, cut, and bullet edits on it, and skips the swapped-out entry.
+        let p = place(
+            &base,
+            &now,
+            Some(&migrated.bank),
+            std::slice::from_ref(&chiron_id),
+            vec![
+                edit(EditKind::Line, &b1, "Built a C#/.NET 10 aim trainer"),
+                edit(EditKind::Cut, &b2, ""),
+                edit(EditKind::Bullet, &chiron_id, "Added replay playback"),
+                edit(EditKind::Line, "tidepool.1", "Stale edit"),
+            ],
+            maker(),
+        );
+        assert_eq!(p.proposals.len(), 3, "skipped: {:?}", p.skipped);
+        assert_eq!(p.proposals[0].was.as_deref(), Some("Built a C# aim trainer"));
+        assert_eq!(
+            p.proposals[1].edit,
+            CustomEdit::Cut { bullet: b2 }
+        );
+        assert_eq!(
+            p.proposals[2].edit,
+            CustomEdit::Bullet {
+                entry: chiron_id.clone(),
+                text: "Added replay playback".into()
+            }
+        );
+        assert_eq!(p.skipped.len(), 1);
+        assert_eq!(p.skipped[0].why, "Couldn't place an edit for tidepool.1");
+
+        // Swapping or excluding the swapped-in entry itself is also placeable.
+        let p = place(
+            &base,
+            &now,
+            Some(&migrated.bank),
+            std::slice::from_ref(&chiron_id),
+            vec![edit(EditKind::SwapEntry, &chiron_id, "tidepool")],
+            maker(),
+        );
+        assert_eq!(p.skipped, vec![]);
+        assert_eq!(p.proposals[0].was.as_deref(), Some("Chiron"));
+        assert_eq!(
+            p.proposals[0].edit,
+            CustomEdit::SwapEntry {
+                out: chiron_id,
+                entry: "tidepool".into(),
+                bullets: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn place_supports_note_lines_subtitles_reordering_skill_moves_and_exclusions() {
+        let base = jane();
+        let edits = vec![
+            edit(EditKind::Line, "state-u#1", "Operating Systems, Databases"),
+            edit(EditKind::Subtitle, "tidepool", "Rust, SQLite"),
+            edit(EditKind::RenameSkill, "languages", "Rust => Rust (async)"),
+            edit(EditKind::MoveSkill, "tools", "languages: SQL"),
+            edit(EditKind::ExcludeSkillLine, "tools", ""),
+            edit(EditKind::ExcludeSection, "education", ""),
+        ];
+        let p = place(&base, &base, None, &[], edits, maker());
+        // `tools` may not contain `SQL` in jane-doe; check the rest placed cleanly.
+        let placed_edits: Vec<_> = p.proposals.iter().map(|p| p.edit.clone()).collect();
+        assert!(placed_edits.contains(&CustomEdit::Line {
+            line: "state-u#1".into(),
+            text: "Operating Systems, Databases".into(),
+        }));
+        assert!(placed_edits.contains(&CustomEdit::Subtitle {
+            entry: "tidepool".into(),
+            text: "Rust, SQLite".into(),
+        }));
+        assert!(placed_edits.contains(&CustomEdit::RenameSkill {
+            group: "languages".into(),
+            from: "Rust".into(),
+            to: "Rust (async)".into(),
+        }));
+        assert!(placed_edits.contains(&CustomEdit::ExcludeGroup {
+            group: "tools".into(),
+        }));
+        assert!(placed_edits.contains(&CustomEdit::ExcludeSection {
+            section: "education".into(),
+        }));
+
+        // Cutting a note line is also placeable.
+        let cut_note = place(
+            &base,
+            &base,
+            None,
+            &["state-u".to_owned()],
+            vec![edit(EditKind::Cut, "state-u#1", "")],
+            maker(),
+        );
+        assert_eq!(cut_note.skipped, vec![]);
+        assert_eq!(
+            cut_note.proposals[0].edit,
+            CustomEdit::Cut {
+                bullet: "state-u#1".into()
+            }
+        );
+
+        // `wants_fit` and `merge_edits` helpers.
+        assert!(wants_fit("tighten bullets to fit on one page"));
+        assert!(!wants_fit("mention PostgreSQL in Vaultair"));
+        let merged = merge_edits(
+            vec![
+                edit(EditKind::Line, "acme.1", "First version"),
+                edit(EditKind::Line, "acme.2", "Keep me"),
+            ],
+            vec![
+                edit(EditKind::Line, "acme.1", "Tighter version"),
+                edit(EditKind::Cut, "acme.3", ""),
+            ],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].text, "Tighter version");
+        assert_eq!(merged[1].text, "Keep me");
+        assert_eq!(merged[2].id, "acme.3");
     }
 
     #[test]

@@ -44,6 +44,7 @@ import type { HomeThreadRow } from "./bindings/HomeThreadRow";
 import type { HomeThreadView } from "./bindings/HomeThreadView";
 import type { ImportChoices } from "./bindings/ImportChoices";
 import type { ImportView } from "./bindings/ImportView";
+import type { InstructTurn } from "./bindings/InstructTurn";
 import type { Instructed } from "./bindings/Instructed";
 import type { JobRow } from "./bindings/JobRow";
 import type { JobView } from "./bindings/JobView";
@@ -197,6 +198,7 @@ export type * from "./bindings/ImportEntry";
 export type * from "./bindings/ImportGroup";
 export type * from "./bindings/ImportSection";
 export type * from "./bindings/ImportView";
+export type * from "./bindings/InstructTurn";
 export type * from "./bindings/Instructed";
 export type * from "./bindings/JobHead";
 export type * from "./bindings/JobRow";
@@ -496,12 +498,19 @@ export const saveVariant = (review: string, key: string) => invoke<ReviewView>("
 export const keepFact = (review: string, entry: string, skill: string) =>
   invoke<ReviewView>("keep_fact", { review, entry, skill });
 /**
- * One model call: `instruction` carried out over the page (or only `scope`: entry, bullet or skills-line ids, or
- * `"summary"`), each edit added as your own and off: pending until `accept`. One undo step. Emits `progress`.
- * `confirmed` names skills you say you have though the resume doesn't show them (a skipped part's `term`).
+ * One model call (plus an automatic 1-pass layout repair when fitting to the page limit still overflows):
+ * `instruction` carried out over the page (or only `scope`: entry, bullet, note-line or skills-line ids, or
+ * `"summary"`). When `autoApply` is false, each edit lands pending until `accept`; when true, edits land straight on
+ * the page in one atomic undo step. `history` carries recent turns for follow-up context.
  */
-export const instruct = (review: string, instruction: string, scope: string[], confirmed: string[] = []) =>
-  invoke<Instructed>("instruct", { review, instruction, scope, confirmed });
+export const instruct = (
+  review: string,
+  instruction: string,
+  scope: string[],
+  confirmed: string[] = [],
+  history: InstructTurn[] = [],
+  autoApply = false,
+) => invoke<Instructed>("instruct", { review, instruction, scope, confirmed, history, autoApply });
 /** Turns these changes on, one undo step; any other change in on the same line goes off (`displaced`). */
 export const accept = (review: string, keys: string[]) => invoke<Accepted>("accept", { review, keys });
 /** One undo step: your own edits among `keys` removed, suggestions turned off. */

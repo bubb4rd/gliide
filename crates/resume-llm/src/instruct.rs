@@ -26,6 +26,24 @@ pub fn schema() -> Schema {
     Schema::parse(SCHEMA).expect("prompts/instruct.schema.json is a valid schema")
 }
 
+/// Rendered layout feedback from Typst so Instruct knows exact page overflow and wrapped line counts.
+#[derive(Clone, Debug)]
+pub struct LayoutInfo {
+    pub pages: u32,
+    pub page_limit: u32,
+    /// `(id, wrapped_lines)` for rendered bullets and skills lines on the page.
+    pub line_counts: Vec<(String, u32)>,
+}
+
+/// One prior turn in the chat thread so follow-up instructions keep conversational context.
+#[derive(Clone, Debug)]
+pub struct HistoryItem {
+    pub ask: String,
+    pub reply: String,
+    /// Short summary of accepted/rejected proposals (empty when none).
+    pub outcome: String,
+}
+
 /// What Instruct reads.
 #[derive(Clone, Copy, Debug)]
 pub struct InstructInput<'a> {
@@ -39,6 +57,10 @@ pub struct InstructInput<'a> {
     pub scope: &'a [String],
     /// Skills the candidate confirms having though the resume doesn't show them.
     pub confirmed: &'a [String],
+    /// Actual Typst page count and wrapped line counts, when available.
+    pub layout: Option<&'a LayoutInfo>,
+    /// Recent completed turns in this thread (oldest first).
+    pub history: &'a [HistoryItem],
     pub instruction: &'a str,
 }
 
@@ -120,6 +142,34 @@ pub fn input(i: &InstructInput<'_>) -> String {
             s.push_str("</bank>\n");
         }
     }
+    if let Some(layout) = i.layout {
+        s.push_str("<layout>\n");
+        if layout.pages > layout.page_limit {
+            let over = layout.pages - layout.page_limit;
+            let _ = writeln!(
+                s,
+                "pages: {} (limit: {}, over by {} {})",
+                layout.pages,
+                layout.page_limit,
+                over,
+                if over == 1 { "page" } else { "pages" }
+            );
+        } else {
+            let _ = writeln!(s, "pages: {} (limit: {}, fits)", layout.pages, layout.page_limit);
+        }
+        let multi: Vec<_> = layout
+            .line_counts
+            .iter()
+            .filter(|(_, n)| *n >= 2)
+            .collect();
+        if !multi.is_empty() {
+            s.push_str("wrapped lines (>= 2 lines):\n");
+            for (id, n) in multi {
+                let _ = writeln!(s, "- {id}: {n} lines");
+            }
+        }
+        s.push_str("</layout>\n");
+    }
     s.push_str("<terms>\n");
     for (t, on) in i.terms {
         let mark = if *on {
@@ -146,6 +196,18 @@ pub fn input(i: &InstructInput<'_>) -> String {
         s.push('\n');
     }
     s.push_str("</scope>\n");
+    if !i.history.is_empty() {
+        s.push_str("<history>\n");
+        for h in i.history.iter().rev().take(6).rev() {
+            let _ = writeln!(s, "- User: {}", h.ask.trim());
+            if h.outcome.trim().is_empty() {
+                let _ = writeln!(s, "  Assistant: {}", h.reply.trim());
+            } else {
+                let _ = writeln!(s, "  Assistant: {} ({})", h.reply.trim(), h.outcome.trim());
+            }
+        }
+        s.push_str("</history>\n");
+    }
     let _ = writeln!(s, "<instruction>{}</instruction>", i.instruction.trim());
     s
 }
@@ -180,9 +242,15 @@ pub enum EditKind {
     Skill,
     Cut,
     RemoveSkill,
+    RenameSkill,
+    MoveSkill,
+    Subtitle,
+    Reorder,
     Include,
     SwapEntry,
     Exclude,
+    ExcludeSkillLine,
+    ExcludeSection,
 }
 
 /// A part of the instruction left undone, and why.
@@ -242,7 +310,7 @@ mod tests {
     use serde::Deserialize;
     use serde_json::json;
 
-    use super::{EditKind, InstructInput, Reply, input, terms};
+    use super::{EditKind, HistoryItem, InstructInput, LayoutInfo, Reply, input, terms};
 
     fn jane() -> (Bank, Master) {
         let path = concat!(
@@ -288,12 +356,24 @@ mod tests {
         let resume = resolve(&bank, &master).unwrap();
         let terms = [("Rust".to_owned(), true), ("Kafka".to_owned(), false)];
         let scope = ["acme".to_owned(), "summary".to_owned()];
+        let layout = LayoutInfo {
+            pages: 2,
+            page_limit: 1,
+            line_counts: vec![("acme.1".into(), 3), ("acme.2".into(), 1)],
+        };
+        let history = [HistoryItem {
+            ask: "swap in kenning".into(),
+            reply: "Swapped borgwithus for Kenning.".into(),
+            outcome: "accepted 1".into(),
+        }];
         let text = input(&InstructInput {
             resume: &resume,
             bank: &bank,
             terms: &terms,
             scope: &scope,
             confirmed: &["Bash".to_owned(), "Kafka".to_owned()],
+            layout: Some(&layout),
+            history: &history,
             instruction: " lean into backend ",
         });
         assert!(text.starts_with("<resume>\nJane Q. Doe\n"));
@@ -303,9 +383,11 @@ mod tests {
             "  (budget) 1 line, 100 characters\n",
             "  (variant 0) Added GitHub Actions tests\n",
             "[languages] Languages: Rust",
-            "</resume>\n<terms>\nRust (on the page)\nKafka (not on the page)\n</terms>\n",
+            "<layout>\npages: 2 (limit: 1, over by 1 page)\nwrapped lines (>= 2 lines):\n- acme.1: 3 lines\n</layout>\n",
+            "<terms>\nRust (on the page)\nKafka (not on the page)\n</terms>\n",
             "<confirmed>\nBash\nKafka\n</confirmed>\n",
             "<scope>\nacme\nsummary\n</scope>\n",
+            "<history>\n- User: swap in kenning\n  Assistant: Swapped borgwithus for Kenning. (accepted 1)\n</history>\n",
         ] {
             assert!(text.contains(part), "missing {part:?} in\n{text}");
         }
@@ -317,6 +399,8 @@ mod tests {
             terms: &terms,
             scope: &[],
             confirmed: &[],
+            layout: None,
+            history: &[],
             instruction: "x",
         });
         assert!(anywhere.contains("<scope>\nanywhere\n</scope>\n"));
@@ -332,8 +416,14 @@ mod tests {
                 { "kind": "summary", "id": "", "text": "Software engineer", "why": "Title" },
                 { "kind": "bullet", "id": "acme", "text": "Wrote SQL", "why": "Databases" },
                 { "kind": "skill", "id": "languages", "text": "SQL", "why": "Databases" },
+                { "kind": "rename_skill", "id": "languages", "text": "Postgres => PostgreSQL", "why": "Posting name" },
+                { "kind": "move_skill", "id": "tools", "text": "languages: SQL", "why": "Group cleanly" },
+                { "kind": "subtitle", "id": "tidepool", "text": "Rust, SQLite", "why": "Tighter stack" },
+                { "kind": "reorder", "id": "projects", "text": "tidepool, library", "why": "Best first" },
                 { "kind": "swap_entry", "id": "tidepool", "text": "chiron:chiron.1,chiron.2", "why": "Adds C# and .NET" },
-                { "kind": "exclude", "id": "library", "text": "", "why": "Frees space" }
+                { "kind": "exclude", "id": "library", "text": "", "why": "Frees space" },
+                { "kind": "exclude_skill_line", "id": "tools", "text": "", "why": "Frees space" },
+                { "kind": "exclude_section", "id": "education", "text": "", "why": "Frees space" }
             ],
             "skipped": [
                 { "what": "distributed systems", "why": "Nothing in your bank backs it", "term": "" },
@@ -350,8 +440,14 @@ mod tests {
                 EditKind::Summary,
                 EditKind::Bullet,
                 EditKind::Skill,
+                EditKind::RenameSkill,
+                EditKind::MoveSkill,
+                EditKind::Subtitle,
+                EditKind::Reorder,
                 EditKind::SwapEntry,
                 EditKind::Exclude,
+                EditKind::ExcludeSkillLine,
+                EditKind::ExcludeSection,
             ]
         );
         let terms: Vec<_> = r.skipped.iter().map(|s| s.term.as_str()).collect();

@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use resume_core::apply::{ApplyError, apply};
+use resume_core::apply::{ApplyError, appended, apply, swap_phrase};
 use resume_core::bank::BankEntry;
 use resume_core::candidates::trim_one_bullet;
 use resume_core::change::{Change, Decision, Draft, Op, Origin, State};
@@ -106,7 +106,7 @@ pub fn tailor(
     compiles.fit += 1;
     let now = cx.score(&base, &now_page, renderer)?;
 
-    let edits: Vec<LineEdit> = changes.iter().map(|c| cx.line_edit(c)).collect();
+    let edits: Vec<LineEdit> = changes.iter().map(|c| cx.line_edit(c, changes)).collect();
     let after = changes
         .iter()
         .zip(&edits)
@@ -314,8 +314,9 @@ impl Cx<'_> {
         }
     }
 
-    /// The lines `c` changes, applied to the master alone, beside the master text each replaces.
-    fn line_edit(&self, c: &Change) -> LineEdit {
+    /// The lines `c` changes, applied to the master alone (or to a bank entry a `SwapEntry`/`Include` brings in),
+    /// beside the text each replaces.
+    fn line_edit(&self, c: &Change, changes: &[Change]) -> LineEdit {
         if !matches!(
             c.op,
             Op::Rewrite { .. }
@@ -328,8 +329,122 @@ impl Cx<'_> {
         }
         match self.apply([c]) {
             Ok(applied) => LineEdit::Lines(changed_lines(&applied, self.base)),
-            Err(e) => LineEdit::Failed(e.to_string()),
+            Err(e) => self
+                .bank_line_edit(c, changes)
+                .unwrap_or_else(|| LineEdit::Failed(e.to_string())),
         }
+    }
+
+    /// Fallback for a line edit targeting a bullet or note of a bank entry brought onto the page by a `SwapEntry`
+    /// or `Include` in `changes`: compares the new text against the bank entry's original text.
+    fn bank_line_edit(&self, c: &Change, changes: &[Change]) -> Option<LineEdit> {
+        let target = match &c.op {
+            Op::Rewrite { bullet, .. } | Op::UseVariant { bullet, .. } => bullet.as_str(),
+            Op::Set { line, .. } | Op::Swap { line, .. } => line.as_str(),
+            Op::NoteAdd { note, .. } => note.as_str(),
+            _ => return None,
+        };
+        let added = |entry_id: &str| {
+            changes.iter().any(|x| {
+                matches!(
+                    &x.op,
+                    Op::SwapEntry { entry, .. } | Op::Include { entry, .. } if entry == entry_id
+                )
+            })
+        };
+        if let Some((entry_id, n)) = target.rsplit_once('#')
+            && let Some(idx) = n.parse::<usize>().ok().and_then(|k| k.checked_sub(1))
+        {
+            if !added(entry_id) {
+                return None;
+            }
+            let be = self
+                .bank
+                .sections
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|e| e.id == entry_id)?;
+            let note = be.notes.get(idx)?;
+            let new_text = match &c.op {
+                Op::Set { text, .. } => text.clone(),
+                Op::Swap { from, to, .. } => swap_phrase(&note.text, from, to)?,
+                Op::NoteAdd { term, .. } => appended(&note.text, term),
+                _ => return None,
+            };
+            let cand = |text: String| Candidate {
+                id: String::new(),
+                kind: LineKind::Note,
+                depth: 0,
+                text,
+                label: note.label.clone(),
+            };
+            return Some(LineEdit::Lines(vec![(
+                cand(new_text),
+                cand(note.text.clone()),
+            )]));
+        }
+        let (be, b) = match self
+            .bank
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .find_map(|e| e.bullets.iter().find(|b| b.id == target).map(|b| (e, b)))
+        {
+            Some(pair) => pair,
+            None => {
+                // Also support editing a bullet that a prior `Op::Add` change placed on the page (whose id is its key).
+                let (entry_id, orig_text) = changes.iter().find_map(|x| match &x.op {
+                    Op::Add { entry, text } if x.key == target => {
+                        Some((entry.as_str(), text.as_str()))
+                    }
+                    _ => None,
+                })?;
+                let new_text = match &c.op {
+                    Op::Rewrite { text, .. } | Op::Set { text, .. } => text.clone(),
+                    Op::Swap { from, to, .. } => swap_phrase(orig_text, from, to)?,
+                    _ => return None,
+                };
+                let depth = self
+                    .bank
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries)
+                    .find(|e| e.id == entry_id)
+                    .map_or(0, |e| u32::from(!e.notes.is_empty()));
+                let cand = |text: String| Candidate {
+                    id: String::new(),
+                    kind: LineKind::Bullet,
+                    depth,
+                    text,
+                    label: String::new(),
+                };
+                return Some(LineEdit::Lines(vec![(
+                    cand(new_text),
+                    cand(orig_text.to_owned()),
+                )]));
+            }
+        };
+        if !added(&be.id) {
+            return None;
+        }
+        let new_text = match &c.op {
+            Op::Rewrite { text, .. } | Op::Set { text, .. } => text.clone(),
+            Op::UseVariant { variant, .. } => b.variants.get(*variant)?.clone(),
+            Op::Swap { from, to, .. } => swap_phrase(&b.text, from, to)?,
+            _ => return None,
+        };
+        let depth = u32::from(!be.notes.is_empty());
+        let cand = |text: String| Candidate {
+            id: String::new(),
+            kind: LineKind::Bullet,
+            depth,
+            text,
+            label: String::new(),
+        };
+        Some(LineEdit::Lines(vec![(
+            cand(new_text),
+            cand(b.text.clone()),
+        )]))
     }
 
     /// The fit check from `slots`: line budgets from one measure compile, then the page loop.

@@ -34,6 +34,7 @@ import {
   type CoverView,
   type Decision,
   type Exported,
+  type InstructTurn,
   type JobView,
   type KeyDecision,
   type ReviewView,
@@ -90,6 +91,26 @@ function nextDecision(state: ChangeState): Decision | null {
   }
 }
 
+const AUTO_APPLY_KEY = "ez-chat-auto";
+
+function readAutoApply(): boolean {
+  if (typeof localStorage === "undefined") return false;
+  try {
+    return localStorage.getItem(AUTO_APPLY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeAutoApply(on: boolean) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(AUTO_APPLY_KEY, on ? "1" : "0");
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 export class Session {
   readonly job: string;
   /** The posting with its requirements, once Extract ran. */
@@ -116,6 +137,13 @@ export class Session {
   drafting = $state<"letter" | number | null>(null);
   /** What you asked the agent on this review, oldest first: the chat's turns. */
   turns = $state<Turn[]>([]);
+  /** When true, chat instructions land directly on the page (still one Ctrl+Z undo step) instead of waiting for accept. */
+  autoApply = $state<boolean>(readAutoApply());
+
+  setAutoApply(on: boolean) {
+    this.autoApply = on;
+    writeAutoApply(on);
+  }
 
   /** Reports a command's failure (the screen toasts it). */
   onerror: (e: AppError) => void = () => {};
@@ -270,6 +298,16 @@ export class Session {
       if (!review || !this.#alive || this.phase !== "ready") return null;
       const thread = review.id;
       const list = this.turns;
+      const history: InstructTurn[] = list
+        .filter((t) => t.status === "done")
+        .slice(-6)
+        .map((t) => {
+          const acc = t.proposals.filter((p) => proposalState(review, p) === "accepted").length;
+          const rej = t.proposals.filter((p) => proposalState(review, p) === "rejected").length;
+          const parts = [acc > 0 && `accepted ${acc}`, rej > 0 && `rejected ${rej}`].filter(Boolean);
+          return { ask: t.ask, reply: t.reply, outcome: parts.join(", ") };
+        });
+      const auto = this.autoApply;
       list.push({
         id: crypto.randomUUID(),
         at: Date.now(),
@@ -292,13 +330,15 @@ export class Session {
           ask,
           scope.map((m) => m.id),
           confirmed,
+          history,
+          auto,
         );
         turn.reply = done.reply;
         turn.model = done.model;
         void app.refreshModels();
         turn.proposals = done.proposals.map((p) => ({
           ...p,
-          displaced: [],
+          displaced: done.applied ? done.displaced.filter((d) => d.by === p.key).map((d) => d.key) : [],
           rejected: false,
         }));
         turn.skipped = done.skipped;

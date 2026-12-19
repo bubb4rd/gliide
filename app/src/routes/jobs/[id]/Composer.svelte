@@ -16,12 +16,14 @@
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
   import AtSign from "@lucide/svelte/icons/at-sign";
   import Briefcase from "@lucide/svelte/icons/briefcase";
+  import ListChecks from "@lucide/svelte/icons/list-checks";
   import Quote from "@lucide/svelte/icons/quote";
   import Scissors from "@lucide/svelte/icons/scissors";
   import Square from "@lucide/svelte/icons/square";
   import SquareSlash from "@lucide/svelte/icons/square-slash";
   import Tag from "@lucide/svelte/icons/tag";
   import Wrench from "@lucide/svelte/icons/wrench";
+  import Zap from "@lucide/svelte/icons/zap";
   import type { EditTargets, ReviewView } from "$lib/api";
   import { app } from "$lib/stores/app.svelte";
   import { Button, CompanyMark, Icon, Kbd, KeyFooter, type KeyCommand, Thinking, tip } from "$lib/ui";
@@ -122,22 +124,23 @@
   );
 
   /**
-   * The lines you can quote, as the page reads them now: each bullet and the summary, once (an edit that's on reads
-   * as its new wording, one that's off as the line it would replace). Note lines can't be asked about alone.
+   * The lines you can quote, as the page reads them now: each bullet, note line, and the summary, once (an edit
+   * that's on reads as its new wording, one that's off as the line it would replace).
    */
   const lines = $derived.by(() => {
-    const quotable = (id: string | null): id is string => id === SUMMARY.id || /^.+\.\d+$/.test(id ?? "");
+    const quotable = (id: string | null): id is string =>
+      id === SUMMARY.id || /^.+\.\d+$/.test(id ?? "") || /^.+#\d+$/.test(id ?? "");
     const byId = new Map<string, { id: string; text: string; place: string; on: boolean }>();
     for (const g of review.groups)
       for (const c of g.changes) {
         const on = c.state === "in" || c.state === "forced";
         const text = on ? c.text : c.was;
-        if (!c.rewritable || !quotable(c.target) || text === null || byId.get(c.target)?.on) continue;
+        if (!quotable(c.target) || text === null || byId.get(c.target)?.on) continue;
         byId.set(c.target, { id: c.target, text, place: placeOf(c.target, g.label, targets).main, on });
       }
     for (const l of review.lines) {
       const lineId = l.line ?? SUMMARY.id;
-      if (!l.rewritable || !quotable(lineId) || byId.has(lineId)) continue;
+      if (!quotable(lineId) || byId.has(lineId)) continue;
       byId.set(lineId, { id: lineId, text: l.text, place: placeOf(lineId, l.place, targets).main, on: false });
     }
     return [...byId.values()];
@@ -435,6 +438,20 @@
         <span class="agent__name">{model}</span>
       </span>
       <span class="tools__end">
+        <Button
+          variant="ghost"
+          size="sm"
+          class={s.autoApply ? "composer__auto--on" : undefined}
+          icon={s.autoApply ? Zap : ListChecks}
+          aria-pressed={s.autoApply}
+          {@attach tip(
+            s.autoApply
+              ? "Auto-apply on: edits land straight on the page in one undo step (click to review first)"
+              : "Review mode: edits land as cards to accept or reject (click to auto-apply)",
+          )}
+          disabled={!ready}
+          onclick={() => s.setAutoApply(!s.autoApply)}>{s.autoApply ? "Auto" : "Review"}</Button
+        >
         <KeyFooter bare {keys} />
         {#if busy}
           <Button
@@ -592,6 +609,10 @@
     align-items: center;
     gap: var(--space-1);
     margin-inline-start: auto;
+  }
+  .tools :global(.composer__auto--on) {
+    color: var(--accent-text);
+    background: var(--accent-soft);
   }
 
   /*

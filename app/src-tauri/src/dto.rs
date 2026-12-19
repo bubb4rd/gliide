@@ -1688,10 +1688,26 @@ pub enum CustomEdit {
     Skill { group: String, item: String },
     /// A skill removed from a skills line for this posting.
     RemoveSkill { group: String, item: String },
+    /// A skill renamed on a skills line for this posting.
+    RenameSkill {
+        group: String,
+        from: String,
+        to: String,
+    },
+    /// A skill moved from one skills line to another for this posting.
+    MoveSkill {
+        from: String,
+        to: String,
+        item: String,
+    },
     /// A bullet or note line in your own words.
     Line { line: String, text: String },
-    /// A bullet cut from the resume for this posting.
+    /// A bullet or note line cut from the resume for this posting.
     Cut { bullet: String },
+    /// An entry's subtitle updated for this posting.
+    Subtitle { entry: String, text: String },
+    /// Entries reordered within a section for this posting.
+    Reorder { section: String, entries: Vec<String> },
     /// A bank entry (e.g. certification or project) included for this posting.
     Include { entry: String, bullets: Vec<String> },
     /// A shown entry replaced in place by an unshown bank entry for this posting.
@@ -1702,6 +1718,10 @@ pub enum CustomEdit {
     },
     /// A shown entry hidden for this posting.
     Exclude { entry: String },
+    /// A skills line hidden for this posting.
+    ExcludeGroup { group: String },
+    /// A section hidden for this posting.
+    ExcludeSection { section: String },
     /// The summary line.
     Summary { text: String },
 }
@@ -1749,8 +1769,19 @@ pub struct Rewritten {
     pub flags: Vec<String>,
 }
 
-/// What `instruct` did: the review with every proposal in it, pending (off the page until you accept it), the
-/// model's reply, and what it left undone.
+/// One prior turn in the chat thread, passed to `instruct` for follow-up context.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct InstructTurn {
+    pub ask: String,
+    pub reply: String,
+    #[serde(default)]
+    pub outcome: String,
+}
+
+/// What `instruct` did: the review with every proposal in it (pending in review mode, or applied straight to the page
+/// in auto-apply mode), the model's reply, any displaced changes, and what it left undone.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1761,6 +1792,10 @@ pub struct Instructed {
     /// The model id that served this call, else the `--model` alias or name it asked for.
     pub model: String,
     pub proposals: Vec<Proposal>,
+    /// Changes turned off to make room when auto-apply landed edits straight on the page.
+    pub displaced: Vec<Displaced>,
+    /// True when `auto_apply` turned the proposals on immediately.
+    pub applied: bool,
     /// Parts of the instruction it couldn't do honestly, and edits that couldn't be placed.
     pub skipped: Vec<Skipped>,
 }

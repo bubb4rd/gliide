@@ -12,7 +12,8 @@ use crate::dto::{
     Decision, DigAnswer, DigCapture, DigQuestions, EditTargets, EntryEdit, EntryView, Exported,
     ExtensionBridgeStatus, FeedSettingsDto, FeedSettingsView, FeedView, FolderPdf, FolderView,
     HomeActionPatch, HomeMention, HomeThreadRow, HomeThreadView, ImportChoices, ImportView,
-    Instructed, JobRow, JobView, KeyDecision, Library, LiveRun, LiveSession, LiveTakenBack,
+    InstructTurn, Instructed, JobRow, JobView, KeyDecision, Library, LiveRun, LiveSession,
+    LiveTakenBack,
     LogoRow, LogoSource, MasterEdit, MasterExported, MasterPreview, Nudge, Place,
     PracticeTurn, PrepView, Progress, ReviewView, Rewritten, Round, RoundDraft, RoundsView,
     RouteLatency, SalaryRange, SearchCursor, SearchResults, SentView, Settings, StatusSet,
@@ -499,8 +500,19 @@ pub async fn instruct(
     instruction: String,
     scope: Vec<String>,
     confirmed: Vec<String>,
+    history: Option<Vec<InstructTurn>>,
+    auto_apply: Option<bool>,
 ) -> Res<Instructed> {
-    review::instruct(&app, &review, instruction, scope, confirmed).await
+    review::instruct(
+        &app,
+        &review,
+        instruction,
+        scope,
+        confirmed,
+        history.unwrap_or_default(),
+        auto_apply.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]

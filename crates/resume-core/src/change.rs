@@ -100,6 +100,19 @@ pub enum Op {
         section: String,
         entries: Vec<String>,
     },
+    /// The entry's subtitle (e.g. tech stack or role subtitle) set to `text` for this posting.
+    Subtitle {
+        entry: String,
+        text: String,
+    },
+    /// A skills line hidden for this posting.
+    ExcludeGroup {
+        group: String,
+    },
+    /// A section hidden for this posting.
+    ExcludeSection {
+        section: String,
+    },
     /// The summary line (a summary section is added when the master has none).
     Summary {
         text: String,
@@ -133,6 +146,9 @@ impl Op {
             Op::Exclude { entry } => ("exclude", entry.clone()),
             Op::SwapEntry { out, entry, .. } => ("swap_entry", format!("{out}>{entry}")),
             Op::Reorder { section, .. } => ("reorder", section.clone()),
+            Op::Subtitle { entry, .. } => ("subtitle", entry.clone()),
+            Op::ExcludeGroup { group } => ("exclude_group", group.clone()),
+            Op::ExcludeSection { section } => ("exclude_section", section.clone()),
             Op::Summary { .. } => ("summary", String::new()),
         }
     }
