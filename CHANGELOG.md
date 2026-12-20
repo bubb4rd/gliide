@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.16.2 (unreleased)
+## 0.16.3
+
+- Review chat now reads the tailored resume (including swapped entries) when placing and measuring edits, verifies that proposals still fit on one page, and can auto-apply verified edits.
+- Antigravity prompts and schemas now stream over stdin (`stream-json`) instead of CLI arguments — avoiding Windows' 8 KB / 32 KB command-line length limits on large postings — and Windows discovery prefers native `.exe` binaries over `.cmd` shims.
+
+## 0.16.2
 
 Changes since 0.16.0, including the Windows toolbar from the unpublished 0.16.1 tag.
 
