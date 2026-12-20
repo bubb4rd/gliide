@@ -546,6 +546,7 @@
           notes={release.notes}
           picture={release.picture}
           onrelease={() => void openUrl(release!.url)}
+          onlink={(url) => void openUrl(url)}
           ondismiss={dismissRelease}
         />
       </div>

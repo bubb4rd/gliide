@@ -900,7 +900,7 @@
               </dd>
               <dd class="detail">
                 <p class="hint num" aria-live="polite">{updateLine}</p>
-                {#if update?.available && update.notes}<div class="notes"><ReleaseNotes notes={update.notes} /></div>{/if}
+                {#if update?.available && update.notes}<div class="notes"><ReleaseNotes notes={update.notes} onlink={visit} /></div>{/if}
                 {#if update?.error}<p class="problem">{update.error}</p>{/if}
               </dd>
             </div>
@@ -1101,6 +1101,7 @@
   }
   /* A release's notes, as a list of its changes, under where updates stand. */
   .notes {
+    min-width: 0;
     margin: var(--space-3) 0 0;
   }
   /* Notifications: Interviews (a 28px icon box in accent, its name over a meta line, Turn on or its checkbox at the

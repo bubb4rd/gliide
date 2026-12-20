@@ -329,6 +329,20 @@
     "- Settings → Usage shows a day’s calls in its tooltip.",
     "- Export names a cover letter after the posting.",
   ].join("\n");
+  /** Release notes in GitHub Markdown: redundant heading, bold leads, inline code, long filenames, italics, compare URL. */
+  const RELEASE_MARKDOWN = [
+    "## What's New in Gliide 0.16.3",
+    "",
+    "- **Review chat edits on swapped entries, 1-page fit verification & auto-apply:** Review chat now reads the tailored resume (including swapped entries) instead of the base master, verifies proposals still fit on one page, and can auto-apply verified edits.",
+    "- **Antigravity stdin (`stream-json`) prompts & Windows discovery:** Sends prompts over stdin via `stream-json` instead of CLI arguments — eliminating Windows' 8 KB / 32 KB limits — and prefers native `.exe` binaries over `.cmd` shims.",
+    "",
+    "### Installers",
+    "- **macOS (Apple Silicon):** `gliide_0.16.3_aarch64.dmg` (Developer ID signed & notarized)",
+    "- **Windows (x64):** `gliide_0.16.3_x64-setup.exe` (unsigned Authenticode — click *More info → Run anyway* on SmartScreen if prompted)",
+    "- **Auto-updater:** `gliide.app.tar.gz`, `gliide_0.16.3_x64-setup.exe.sig`, and combined `latest.json` (`darwin-aarch64` + `windows-x86_64`)",
+    "",
+    "**Full Changelog:** https://github.com/bubb4rd/gliide/compare/v0.16.2...v0.16.3",
+  ].join("\n");
 
   // ── Setup steps: the bar in every state, and a sample that turns as the setup's steps do ──
   const SETUP = ["Welcome", "Experience", "What it says", "Agents", "Appearance", "Ready"];
@@ -2570,6 +2584,12 @@
           <ReleaseNotes notes={RELEASE_PROSE} version="0.8.0" date="2026-11-17T16:49:53Z" />
           <ReleaseNotes notes={RELEASE_LINES} version="0.9.0" />
           <ReleaseNotes notes={RELEASE_PROSE} />
+          <ReleaseNotes
+            notes={RELEASE_MARKDOWN}
+            version="0.16.3"
+            date="2026-12-19T16:49:53Z"
+            onlink={(url) => toast(`Opens ${url}`)}
+          />
         </div>
       </Card>
     </section>
@@ -2609,6 +2629,15 @@
           picture={null}
           onrelease={() => {}}
           ondismiss={() => {}}
+        />
+        <WhatsNew
+          version="0.16.3"
+          date="2026-12-19T16:49:53Z"
+          notes={RELEASE_MARKDOWN}
+          picture={null}
+          onrelease={() => toast("Opens the release on GitHub")}
+          onlink={(url) => toast(`Opens ${url}`)}
+          ondismiss={() => toast("Got it")}
         />
       </div>
     </section>

@@ -59,9 +59,13 @@
     position: relative;
     z-index: 1;
     min-height: 0;
+    min-width: 0;
     max-height: 100%;
-    overflow: auto;
+    overflow-y: auto;
+    overflow-x: hidden;
     overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
     padding: var(--space-5);
     border: 1px solid transparent;
     border-radius: var(--radius-lg);

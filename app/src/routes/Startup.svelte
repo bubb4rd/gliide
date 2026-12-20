@@ -168,7 +168,12 @@
 
 {#snippet whatsNew()}
   <p class="label whats-new">What’s new</p>
-  <ReleaseNotes notes={update?.notes ?? ""} version={update?.available} date={update?.released} />
+  <ReleaseNotes
+    notes={update?.notes ?? ""}
+    version={update?.available}
+    date={update?.released}
+    onlink={(url) => void openUrl(url).catch((e) => (note = appError(e).message))}
+  />
 {/snippet}
 
 <style>

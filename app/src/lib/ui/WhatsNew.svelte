@@ -18,7 +18,7 @@
   import X from "@lucide/svelte/icons/x";
   import Button from "./Button.svelte";
   import { exit } from "./motion";
-  import ReleaseNotes, { releaseChanges } from "./ReleaseNotes.svelte";
+  import ReleaseNotes, { releaseChangeCount } from "./ReleaseNotes.svelte";
   import { tip } from "./tip.svelte";
 
   interface Props {
@@ -30,16 +30,18 @@
     picture: string | null;
     /** Opens the release on GitHub. */
     onrelease: () => void;
+    /** Opens an inline link inside the release notes. */
+    onlink?: (url: string) => void;
     /** Got it, ×, or the caller's Esc. */
     ondismiss: () => void;
   }
 
-  let { version, date, notes, picture, onrelease, ondismiss }: Props = $props();
+  let { version, date, notes, picture, onrelease, onlink, ondismiss }: Props = $props();
 
   /** Folded, the release's headliners: its first changes. */
   const FOLD = 2;
   const uid = $props.id();
-  const count = $derived(releaseChanges(notes).length);
+  const count = $derived(releaseChangeCount(notes));
   /** Three or fewer show whole: hiding one behind "Show 1 more" says less than showing it. */
   const folds = $derived(count > FOLD + 1);
   let open = $state(false);
@@ -94,7 +96,7 @@
     />
   </div>
   <div class="body" bind:this={body} onscroll={measure}>
-    <ReleaseNotes {notes} limit={folds && !open ? FOLD : null} id="{uid}-notes" />
+    <ReleaseNotes {notes} limit={folds && !open ? FOLD : null} id="{uid}-notes" {onlink} />
     {#if folds}
       <div class="fold">
         <Button
@@ -119,7 +121,7 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    width: 320px;
+    width: min(320px, calc(100vw - var(--space-6)));
     max-height: min(560px, var(--wn-room, 560px));
     overflow: hidden;
     isolation: isolate;
@@ -166,6 +168,7 @@
   .head {
     position: relative;
     display: grid;
+    min-width: 0;
     padding: 0 var(--space-12) var(--space-1) var(--space-4);
   }
   .title {
@@ -202,9 +205,14 @@
   .body {
     flex: 1 1 auto;
     min-height: 0;
+    min-width: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     align-content: start;
     gap: var(--space-2);
     padding: var(--space-3) var(--space-4) var(--space-1);
