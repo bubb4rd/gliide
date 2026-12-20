@@ -148,12 +148,12 @@ text shown. Every call runs in an empty temp folder (`$TMPDIR/resume-llm`).
 
 | | `claude -p` | `codex exec` | `agy -p` |
 |---|---|---|---|
-| Schema | `--json-schema` | `--output-schema` (a file): OpenAI's strict structured outputs, so every object lists all its properties as required and sets `additionalProperties: false` (every `prompts/*.schema.json` does) | `--json-schema`, translated: Gemini takes it as a tool's parameters, whose `enum` holds strings only, so a `null` in an enum becomes a nullable `type` and numbers become a range (`priority` 1–3) |
+| Schema | `--json-schema` | `--output-schema` (a file): OpenAI's strict structured outputs, so every object lists all its properties as required and sets `additionalProperties: false` (every `prompts/*.schema.json` does) | `--json-schema` (a file), translated: Gemini takes it as a tool's parameters, whose `enum` holds strings only, so a `null` in an enum becomes a nullable `type` and numbers become a range (`priority` 1–3) |
 | Instructions | `--system-prompt`, in place of Claude Code's | `model_instructions_file`, in place of Codex's own | no system prompt: they open the prompt, in `<instructions>` |
-| Input | stdin | stdin | the `-p` argument (it reads no prompt from stdin; a long prompt meets the OS argument limit, about 1 MB on macOS) |
-| Tools | `--tools ""`, `--setting-sources ""`, `--strict-mcp-config` | the shell (both kinds), image viewing, sub-agents and web search turned off; `--ignore-user-config` (so no MCP servers), `--ignore-rules`, read-only sandbox | every action denied by session-only rules (`--settings`, deny holds in every permission mode): files, URLs, commands, MCP; slash commands off |
+| Input | stdin | stdin | stdin (`--input-format stream-json --output-format stream-json` NDJSON `user` event, so large prompts stay off the command line) |
+| Tools | `--tools ""`, `--setting-sources ""`, `--strict-mcp-config` | the shell (both kinds), image viewing, sub-agents and web search turned off; `--ignore-user-config` (so no MCP servers), `--ignore-rules`, read-only sandbox | every action denied by session-only rules (`--settings` file, deny holds in every permission mode): files, URLs, commands, MCP; slash commands off |
 | Session | `--no-session-persistence` | `--ephemeral` | none to turn off: each call is a conversation of its own in the CLI's history |
-| Output | JSON envelope: `structured_output`, usage, cost, the models that served it | JSON Lines events: the last `agent_message`, `turn.completed`'s usage | JSON envelope: `status`, `structured_output`, usage |
+| Output | JSON envelope: `structured_output`, usage, cost, the models that served it | JSON Lines events: the last `agent_message`, `turn.completed`'s usage | JSON Lines events: the terminal `result` event's `status`, `structured_output`, usage |
 | Default model | `sonnet` | `gpt-6-luna` | `gemini-3.8-flash-low` |
 
 Default models are what the spikes measured: Claude in M0 (below); Codex and Antigravity on today's 12 fixture

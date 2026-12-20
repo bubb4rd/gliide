@@ -36,13 +36,10 @@ Every model call currently assumes a Unix environment in `crates/resume-llm/src/
   - Set `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) via `std::os::windows::process::CommandExt` on every spawned `Command` (`claude`, `codex`, `agy`, `where.exe`, version/auth probes) so headless calls never flash a black console window over the Tauri UI.
   - Handle `.cmd` / `.bat` invocation cleanly (either invoke via `cmd.exe /C` when the discovered path ends in `.cmd`/`.bat`, or resolve the underlying Node script / `.exe` directly to avoid `cmd.exe` quoting and argument-splitting pitfalls).
   - `cli::path_with`: don't fall back to `["/usr/bin", "/bin"]` when `PATH` is unset on Windows.
-- **Antigravity (`agy -p`) Windows command-line length limit (critical):**
-  - `crates/resume-llm/src/antigravity.rs` passes the full prompt as the `-p` CLI argument (`ARCHITECTURE.md §1`).
-  - macOS allows ~1 MB of argv, whereas Windows `CreateProcessW` enforces a hard **32,767-character** command-line limit (and `cmd.exe` caps at **8,191 characters** if launched through a `.cmd` shim!).
-  - Tailoring, Prep, and Debrief prompts routinely approach or exceed 8–32 KB.
-  - **Mitigations to verify before shipping:**
-    1. Test whether `agy` on Windows supports reading the prompt from stdin or a file (`@file` / `--prompt-file`) or ships a native `.exe` (bypassing `cmd.exe`'s 8 KB cap).
-    2. Enforce a pre-flight byte/UTF-16 length check in `antigravity.rs` on Windows and return a clear `LlmError` (suggesting Claude/Codex for oversized prompts if `agy` still cannot read stdin).
+- **Antigravity (`agy`) Windows command-line length limit (resolved):**
+  - `crates/resume-llm/src/antigravity.rs` previously passed the full prompt, schema, and settings as CLI arguments (`agy -p ...`), hitting Windows' 8,191-char (`cmd.exe`) and 32,767-char (`CreateProcessW`) limits on large prompts.
+  - Resolved by using `agy --input-format stream-json --output-format stream-json` with the prompt sent on stdin as an NDJSON `user` event, and passing `--json-schema` and `--settings` via temp files.
+  - `cli::find` on Windows also checks `%LOCALAPPDATA%\<name>\bin` and prefers native `.exe` binaries ahead of `.cmd`/`.bat` shims across candidate directories.
 - **Provider tests on Windows:**
   - `crates/resume-llm/tests/{claude,codex,antigravity}_cli.rs` are currently `#![cfg(unix)]` because `tests/fake/mod.rs` writes `#!/bin/sh` scripts with `PermissionsExt`.
   - Add a tiny Rust fake-agent test binary (or `.cmd` wrapper) so `cargo test --workspace` verifies CLI flags, JSON parsing, repair turns, and timeouts on `windows-latest` CI too.

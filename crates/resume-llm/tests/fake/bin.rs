@@ -1,10 +1,11 @@
 //! Cross-platform fake agent CLI binary used by `crates/resume-llm/tests/{claude,codex,antigravity}_cli.rs`.
-//! Records each call's arguments, stdin, and files named by `--output-schema` / `model_instructions_file=...` in the
-//! directory holding this executable, then writes the queued reply/stderr and exits with the queued status.
+//! Records each call's arguments, stdin, and files named by `--output-schema`, `--json-schema`, `--settings`, and
+//! `model_instructions_file=...` in the directory holding this executable, then writes the queued reply/stderr and
+//! exits with the queued status.
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn main() {
@@ -28,8 +29,11 @@ fn main() {
 
     let mut prev = "";
     for a in &args {
-        if prev == "--output-schema" {
+        if prev == "--output-schema" || (prev == "--json-schema" && Path::new(a).is_file()) {
             fs::copy(a, dir.join(format!("schema.{n}"))).expect("copy schema");
+        }
+        if prev == "--settings" && Path::new(a).is_file() {
+            fs::copy(a, dir.join(format!("settings.{n}"))).expect("copy settings");
         }
         if let Some(raw) = a.strip_prefix("model_instructions_file=") {
             let path: PathBuf = serde_json::from_str::<String>(raw)

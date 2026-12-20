@@ -1,13 +1,13 @@
-//! `agy -p`: the Antigravity CLI, signed in to the user's own Google AI plan. Schema-enforced output
-//! (`--json-schema`, as Gemini takes a schema), every tool denied (session-only deny rules, which hold in every
-//! permission mode), no slash commands. It takes no system prompt, so the instructions open the prompt; and it reads
-//! no prompt from stdin, so the prompt is an argument.
+//! `agy`: the Antigravity CLI, signed in to the user's own Google AI plan. Schema-enforced output
+//! (`--json-schema`, as Gemini takes a schema), every tool denied (session-only deny rules via `--settings`, which
+//! hold in every permission mode), no slash commands. It takes no system prompt, so the instructions open the prompt.
+//! Prompts go on stdin via `--input-format stream-json --output-format stream-json`, and the schema and settings go in
+//! temp files so arbitrarily large prompts stay clear of Windows command-line limits and `.cmd` shim quoting.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::{
@@ -64,37 +64,58 @@ impl AntigravityCli {
 }
 
 impl Turn for AntigravityCli {
-    /// One `agy -p` run.
+    /// One `agy` streaming-JSON turn: the prompt on stdin, the schema and settings in temp files, and the terminal
+    /// `result` event on stdout.
     async fn turn(&self, call: Call<'_>, schema: &Schema) -> Result<(Reply, Attempt), LlmError> {
         cli::working_dir(AGENT, &self.cwd)?;
-        let model = call.model.unwrap_or(&self.model);
-        let prompt_text = prompt(call.system, call.input);
+        // Keep the schema and session settings in temp files apart from the working folder so neither hits Windows
+        // command-line length limits or cmd.exe quote stripping.
+        let files = tempfile::Builder::new()
+            .prefix("resume-llm-agy-")
+            .tempdir()
+            .map_err(|source| LlmError::Spawn {
+                agent: AGENT,
+                bin: std::env::temp_dir(),
+                source,
+            })?;
+        let schema_file = files.path().join("schema.json");
+        let settings_file = files.path().join("settings.json");
         let schema_json = gemini_schema(schema);
-        let args = [
-            "-p",
-            prompt_text.as_str(),
-            "--output-format",
-            "json",
-            "--json-schema",
-            schema_json.as_str(),
-            "--disable-slash-commands",
-            "--settings",
-            DENY_ALL,
-            "--model",
-            model,
-        ];
-        #[cfg(windows)]
-        check_windows_cmdline_limit(&self.bin, args.iter().map(OsStr::new))?;
-
+        for (path, text) in [(&schema_file, schema_json.as_str()), (&settings_file, DENY_ALL)] {
+            std::fs::write(path, text).map_err(|source| LlmError::Spawn {
+                agent: AGENT,
+                bin: path.clone(),
+                source,
+            })?;
+        }
+        let model = call.model.unwrap_or(&self.model);
+        let stdin_payload = stream_input(&prompt(call.system, call.input));
         let mut cmd = Command::new(&self.bin);
-        cmd.args(args).current_dir(&self.cwd);
-        let (out, latency_ms) = cli::run(AGENT, &self.bin, cmd, None, self.timeout).await?;
+        cmd.args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--json-schema",
+        ])
+        .arg(&schema_file)
+        .args(["--disable-slash-commands", "--settings"])
+        .arg(&settings_file)
+        .args(["--model", model])
+        .current_dir(&self.cwd);
+        let (out, latency_ms) = cli::run(
+            AGENT,
+            &self.bin,
+            cmd,
+            Some(stdin_payload.as_bytes()),
+            self.timeout,
+        )
+        .await?;
+        drop(files);
 
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let envelope = serde_json::from_str::<Value>(stdout.trim())
-            .ok()
-            .filter(Value::is_object);
+        let envelope = result_envelope(&stdout);
         let error = envelope
             .as_ref()
             .and_then(|e| e.get("error"))
@@ -162,57 +183,37 @@ impl Llm for AntigravityCli {
     }
 }
 
-/// Pre-flight Windows command-line length check for `agy -p`.
-///
-/// `agy` takes the entire prompt and JSON schema as CLI arguments rather than on stdin. On Windows, native `.exe`
-/// binaries and unwrapped npm shims (`node <script.js>`) are capped at `CreateProcessW`'s 32,767 UTF-16 code units,
-/// while unresolved `.cmd`/`.bat` shims go through `cmd.exe` and are capped at 8,191 characters.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn check_windows_cmdline_limit<'a>(
-    bin: &Path,
-    args: impl IntoIterator<Item = &'a OsStr>,
-) -> Result<(), LlmError> {
-    let args: Vec<&'a OsStr> = args.into_iter().collect();
-    if let Some((node, script)) = cli::resolve_npm_shim(bin) {
-        let len = cli::windows_cmdline_utf16_len(
-            node.as_os_str(),
-            std::iter::once(script.as_os_str()).chain(args),
-        );
-        if len > cli::WINDOWS_CMDLINE_LIMIT {
-            return Err(LlmError::Agent {
-                agent: AGENT,
-                message: format!(
-                    "prompt is too long for Antigravity on Windows ({len} UTF-16 chars; Windows limits command lines to {}). Switch this role to Claude Code or Codex in Settings for large prompts.",
-                    cli::WINDOWS_CMDLINE_LIMIT
-                ),
-            });
-        }
-        return Ok(());
-    }
+/// Encodes `content` as one NDJSON `user` event for `agy --input-format stream-json`.
+fn stream_input(content: &str) -> String {
+    let mut line = json!({
+        "event": "user",
+        "message": { "content": content }
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
 
-    let is_shim = cli::is_batch_script(bin);
-    let limit = if is_shim {
-        cli::WINDOWS_CMD_SHIM_LIMIT
-    } else {
-        cli::WINDOWS_CMDLINE_LIMIT
-    };
-    let len = cli::windows_cmdline_utf16_len(bin.as_os_str(), args);
-    if len > limit {
-        let message = if is_shim {
-            format!(
-                "prompt is too long for Antigravity on Windows via a .cmd/.bat shim ({len} UTF-16 chars; cmd.exe limits command lines to {limit}). Install a native agy.exe or switch this role to Claude Code or Codex in Settings."
-            )
-        } else {
-            format!(
-                "prompt is too long for Antigravity on Windows ({len} UTF-16 chars; Windows limits command lines to {limit}). Switch this role to Claude Code or Codex in Settings for large prompts."
-            )
+/// Extracts the terminal `result` payload from `agy --output-format stream-json` NDJSON output, falling back to a bare
+/// JSON envelope when `agy` prints one directly.
+fn result_envelope(stdout: &str) -> Option<Value> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
         };
-        return Err(LlmError::Agent {
-            agent: AGENT,
-            message,
-        });
+        if event.get("event").and_then(Value::as_str) == Some("result")
+            && let Some(result) = event.get("result").filter(|v| v.is_object())
+        {
+            return Some(result.clone());
+        }
     }
-    Ok(())
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .filter(Value::is_object)
 }
 
 /// The instructions, then the input: the prompt `agy` gets in place of a system prompt.
@@ -375,60 +376,45 @@ mod tests {
     }
 
     #[test]
-    fn windows_cmdline_guard_allows_normal_prompt_and_rejects_oversized_exe() {
-        let bin = Path::new("C:\\Users\\dev\\.local\\bin\\agy.exe");
-        let small = "hello world";
-        assert!(check_windows_cmdline_limit(bin, [OsStr::new("-p"), OsStr::new(small)]).is_ok());
-
-        let huge = "x".repeat(cli::WINDOWS_CMDLINE_LIMIT);
-        let err = check_windows_cmdline_limit(bin, [OsStr::new("-p"), OsStr::new(&huge)])
-            .expect_err("oversized prompt should fail pre-flight guard");
-        match err {
-            LlmError::Agent { agent, message } => {
-                assert_eq!(agent, AgentKind::Antigravity);
-                assert!(message.contains("32767"), "{message}");
-                assert!(message.contains("Claude Code or Codex"), "{message}");
-            }
-            other => panic!("expected LlmError::Agent, got {other:?}"),
-        }
+    fn stream_input_wraps_prompt_as_single_ndjson_user_event() {
+        let encoded = stream_input("line one\n\"quoted\"");
+        assert!(encoded.ends_with('\n'));
+        assert_eq!(encoded.lines().count(), 1);
+        let parsed: Value = serde_json::from_str(encoded.trim()).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "event": "user",
+                "message": { "content": "line one\n\"quoted\"" }
+            })
+        );
     }
 
     #[test]
-    fn windows_cmdline_guard_enforces_cmd_shim_limit_unless_unwrapped() {
-        let dir = tempfile::tempdir().unwrap();
+    fn result_envelope_reads_terminal_stream_json_result_event() {
+        let ndjson = [
+            "not json noise",
+            &json!({"event": "init", "conversation_id": "c1", "init": {}}).to_string(),
+            &json!({"event": "step_update", "step_update": {"step_type": "agent_response"}}).to_string(),
+            &json!({
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "structured_output": {"ok": true},
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let env = result_envelope(&ndjson).expect("result envelope found");
+        assert_eq!(env["status"], "SUCCESS");
+        assert_eq!(env["structured_output"], json!({"ok": true}));
 
-        // An unresolved .cmd wrapper hits cmd.exe's 8,191-character limit.
-        let opaque_shim = dir.path().join("agy.cmd");
-        std::fs::write(&opaque_shim, "@echo off\r\nC:\\custom\\agy.exe %*\r\n").unwrap();
-        let medium = "m".repeat(10_000);
-        let err = check_windows_cmdline_limit(&opaque_shim, [OsStr::new("-p"), OsStr::new(&medium)])
-            .expect_err("10 KB prompt through unresolved .cmd shim should exceed 8,191 limit");
-        match err {
-            LlmError::Agent { agent, message } => {
-                assert_eq!(agent, AgentKind::Antigravity);
-                assert!(message.contains("8191"), "{message}");
-                assert!(message.contains(".cmd/.bat"), "{message}");
-            }
-            other => panic!("expected LlmError::Agent, got {other:?}"),
-        }
+        let bare = json!({"status": "ERROR", "error": "boom"}).to_string();
+        let env = result_envelope(&bare).expect("bare envelope fallback");
+        assert_eq!(env["error"], "boom");
 
-        // An npm .cmd shim that unwraps to `node <script.js>` bypasses cmd.exe and gets 32,767 chars.
-        let script = dir.path().join("node_modules").join("agy").join("cli.js");
-        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-        std::fs::write(&script, "// agy\n").unwrap();
-        let npm_shim = dir.path().join("agy-npm.cmd");
-        std::fs::write(
-            &npm_shim,
-            "@ECHO off\r\n\"%_prog%\" \"%dp0%\\node_modules\\agy\\cli.js\" %*\r\n",
-        )
-        .unwrap();
-        assert!(
-            check_windows_cmdline_limit(&npm_shim, [OsStr::new("-p"), OsStr::new(&medium)]).is_ok()
-        );
-
-        let huge = "m".repeat(cli::WINDOWS_CMDLINE_LIMIT);
-        let err = check_windows_cmdline_limit(&npm_shim, [OsStr::new("-p"), OsStr::new(&huge)])
-            .expect_err("32 KB+ prompt even on unwrapped npm shim should fail");
-        assert!(matches!(err, LlmError::Agent { agent: AgentKind::Antigravity, .. }));
+        assert!(result_envelope("plain stderr text\n").is_none());
     }
 }

@@ -15,10 +15,12 @@ use crate::{AgentKind, LlmError};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Windows `CreateProcessW` command-line limit in UTF-16 code units (including the terminating NUL).
-pub(crate) const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
 
 /// Windows `cmd.exe` command-line limit in UTF-16 code units when invoking an unresolved `.cmd`/`.bat` shim.
-pub(crate) const WINDOWS_CMD_SHIM_LIMIT: usize = 8_191;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_CMD_SHIM_LIMIT: usize = 8_191;
 
 /// Makes `cwd`, the empty folder a call runs in: nothing there for the agent to pick up as context.
 pub(crate) fn working_dir(agent: AgentKind, cwd: &Path) -> Result<(), LlmError> {
@@ -159,14 +161,16 @@ fn prepare_windows_command(
 }
 
 /// True when `path` is a Windows `.cmd` or `.bat` batch script (invoked via `cmd.exe` with an 8,191-char limit).
-pub(crate) fn is_batch_script(path: &Path) -> bool {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_batch_script(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
 /// Conservative UTF-16 command-line length for `CreateProcessW` (`program` + quoted `args` + NUL).
-pub(crate) fn windows_cmdline_utf16_len<'a>(
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_cmdline_utf16_len<'a>(
     program: &OsStr,
     args: impl IntoIterator<Item = &'a OsStr>,
 ) -> usize {
@@ -177,6 +181,7 @@ pub(crate) fn windows_cmdline_utf16_len<'a>(
     len
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn quoted_utf16_len(s: &OsStr) -> usize {
     // Each embedded quote and preceding backslashes may be escaped; count quotes + surrounding quotes.
     let text = s.to_string_lossy();
@@ -186,7 +191,8 @@ fn quoted_utf16_len(s: &OsStr) -> usize {
 
 /// If `bin` is an npm/pnpm `.cmd`/`.bat` shim that invokes `node` on a local JS entrypoint (`"%dp0%\...\cli.js"`),
 /// returns `(node_binary, script_path)` so callers can spawn `node` directly via `CreateProcessW`.
-pub(crate) fn resolve_npm_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_npm_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
     if !is_batch_script(bin) {
         return None;
     }
@@ -214,6 +220,7 @@ pub(crate) fn resolve_npm_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Extracts the relative JS script path from a `%dp0%` / `%~dp0` reference inside an npm `.cmd` shim.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn extract_npm_shim_script(body: &str) -> Option<&str> {
     for token in body.split('"') {
         let Some(rest) = token
@@ -322,7 +329,8 @@ pub(crate) async fn find(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Candidate paths for `name` on Windows, ordered by common install locations and preferring `.exe` over `.cmd`/`.bat`.
+/// Candidate paths for `name` on Windows, ordered by common install locations and preferring `.exe` over `.cmd`/`.bat`
+/// across all directories so a native binary beats a batch shim.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_candidates(
     name: &str,
@@ -340,6 +348,7 @@ fn windows_candidates(
         dirs.push(home.join("scoop").join("shims"));
     }
     if let Some(local) = localappdata {
+        dirs.push(local.join(name).join("bin"));
         dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
         dirs.push(local.join("Programs").join(name));
         dirs.push(local.join("Programs"));
@@ -358,8 +367,8 @@ fn windows_candidates(
     }
 
     let mut candidates = Vec::with_capacity(dirs.len() * 3);
-    for dir in dirs {
-        for ext in ["exe", "cmd", "bat"] {
+    for ext in ["exe", "cmd", "bat"] {
+        for dir in &dirs {
             candidates.push(dir.join(format!("{name}.{ext}")));
         }
     }
@@ -496,26 +505,32 @@ mod tests {
         for v in ["v18.19.0", "v22.5.1", "not-a-version"] {
             std::fs::create_dir_all(nvm.join(v)).unwrap();
         }
+        let user = dir.path().join("user");
+        let local = dir.path().join("local");
         let candidates = windows_candidates(
-            "codex",
-            Some(&dir.path().join("user")),
-            Some(&dir.path().join("local")),
+            "agy",
+            Some(&user),
+            Some(&local),
             Some(&dir.path().join("roaming")),
             Some(&nvm),
             None,
             None,
         );
-        let first_three: Vec<&str> = candidates
+        // Native %LOCALAPPDATA%\agy\bin\agy.exe ranks ahead of a .cmd shim in %USERPROFILE%\.local\bin.
+        let native_exe = candidates
             .iter()
-            .take(3)
-            .map(|p| p.file_name().unwrap().to_str().unwrap())
-            .collect();
-        assert_eq!(first_three, ["codex.exe", "codex.cmd", "codex.bat"]);
+            .position(|p| p == &local.join("agy").join("bin").join("agy.exe"))
+            .unwrap();
+        let local_bin_cmd = candidates
+            .iter()
+            .position(|p| p == &user.join(".local").join("bin").join("agy.cmd"))
+            .unwrap();
+        assert!(native_exe < local_bin_cmd);
 
         let nvm_pos = |ver: &str| {
             candidates
                 .iter()
-                .position(|p| p == &nvm.join(ver).join("codex.exe"))
+                .position(|p| p == &nvm.join(ver).join("agy.exe"))
                 .unwrap()
         };
         assert!(nvm_pos("v22.5.1") < nvm_pos("v18.19.0"));
