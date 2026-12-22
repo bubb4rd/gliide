@@ -140,7 +140,7 @@
       label: "Sources",
       icon: RadioTower,
       terms:
-        "feed linkedin watchlist careers boards greenhouse lever ashby workday fantastic.jobs apify token browser extension chrome helium firefox clip localhost bridge pairing",
+        "feed linkedin watchlist careers boards greenhouse lever ashby workday fantastic.jobs apify token browser extension chrome helium firefox clip localhost bridge pairing install download",
     },
     {
       id: "sync",
@@ -215,6 +215,8 @@
   // ── Feed & Sources ──
   const BOARDS_ATS = "Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable or Recruitee";
   const APIFY_TOKENS = "https://console.apify.com/settings/integrations";
+  const EXTENSION_RELEASES = "https://github.com/bubb4rd/gliide/releases/latest";
+  const EXTENSION_GUIDE = "https://github.com/bubb4rd/gliide/blob/main/extension/README.md";
 
   let feedView = $state<FeedSettingsView | null>(null);
   /** Bumped when a feed save fails, so its controls redraw from what's stored. */
@@ -751,6 +753,35 @@
                             </dd>
                           </div>
                         {/if}
+                        <div class="field field--detail">
+                          <dt>Install</dt>
+                          <dd class="controls">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              iconEnd={ExternalLink}
+                              {@attach tip(EXTENSION_RELEASES)}
+                              onclick={() => visit(EXTENSION_RELEASES)}
+                            >
+                              Download
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              iconEnd={ExternalLink}
+                              {@attach tip(EXTENSION_GUIDE)}
+                              onclick={() => visit(EXTENSION_GUIDE)}
+                            >
+                              Install guide
+                            </Button>
+                          </dd>
+                          <dd class="detail">
+                            <p class="hint">
+                              For Chrome, Helium, Edge, Brave, Arc and Firefox. Click the extension icon or press
+                              Alt+Shift+G on a job posting to send it here or copy clean text.
+                            </p>
+                          </dd>
+                        </div>
                       </dl>
                     </div>
                   </Card>

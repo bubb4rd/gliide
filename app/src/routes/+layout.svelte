@@ -68,6 +68,7 @@
     Tooltips,
     WhatsNew,
     tip,
+    toast,
   } from "$lib/ui";
   import QuickSearch from "./QuickSearch.svelte";
   import Startup from "./Startup.svelte";
@@ -177,7 +178,12 @@
           onNotification((to) => void goto(to)),
           onClip((job) => {
             app.acceptClip(job);
-            if (!app.setupDue) void goto(`/jobs/${job.id}`);
+            if (app.setupDue) {
+              const name = [job.company, job.role].filter(Boolean).join(" · ") || "Job posting";
+              toast(`Saved ${name} — finish setup to open it`);
+            } else {
+              void goto(`/jobs/${job.id}`);
+            }
           }),
           onProfileClip((ev) => {
             home.acceptProfileClip(ev);

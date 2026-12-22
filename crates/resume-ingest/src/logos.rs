@@ -225,13 +225,54 @@ fn is_web(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
 }
 
+/// Rejects loopback, private, link-local, local/internal hostnames and non-public IP literals.
+fn is_public_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let h = d.trim_end_matches('.').to_ascii_lowercase();
+            h.contains('.')
+                && h != "localhost"
+                && !h.ends_with(".localhost")
+                && !h.ends_with(".local")
+                && !h.ends_with(".internal")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let o = ip.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let this_net = o[0] == 0;
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || cgnat
+                || this_net)
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let s0 = ip.segments()[0];
+            let ula = (s0 & 0xfe00) == 0xfc00;
+            let link_local = (s0 & 0xffc0) == 0xfe80;
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ula
+                || link_local
+                || ip.to_ipv4_mapped().is_some())
+        }
+        None => false,
+    }
+}
+
 /// `url` is on a job board's host (or a subdomain of one).
 pub fn is_board_url(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| is_board(&u))
 }
 
-/// Whether `url` is a safe, non-board direct logo URL hint (e.g. from a browser clip). Allows `media.licdn.com`
-/// (LinkedIn company logos) while blocking job-board hosts and UI chrome CDNs (`static.licdn.com`).
+/// Whether `url` is a safe, public, non-board direct logo URL hint (e.g. from a browser clip). Allows public
+/// employer hosts and `media.licdn.com` (LinkedIn company logos) while blocking private/loopback hosts (SSRF
+/// defense), job-board hosts, and UI chrome CDNs (`static.licdn.com`, `static.indeed.com`).
 pub fn is_allowed_logo_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url.trim()) else {
         return false;
@@ -239,7 +280,7 @@ pub fn is_allowed_logo_url(url: &str) -> bool {
     if !is_web(&parsed) || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    if is_board(&parsed) {
+    if !is_public_host(&parsed) || is_board(&parsed) {
         return false;
     }
     let host = parsed
@@ -247,7 +288,10 @@ pub fn is_allowed_logo_url(url: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    !matches!(host.as_str(), "static.licdn.com" | "static.indeed.com")
+    if host == "licdn.com" || host.ends_with(".licdn.com") {
+        return host.starts_with("media.");
+    }
+    host != "static.indeed.com"
 }
 
 /// Employer homepage URLs to inspect for site icons given a posting or application link: `https://{host}/`, plus the
@@ -315,4 +359,32 @@ fn is_board(url: &Url) -> bool {
                 .strip_suffix(b)
                 .is_some_and(|rest| rest.ends_with('.'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_logo_url_accepts_public_employer_and_media_cdn_logos() {
+        assert!(is_allowed_logo_url("https://acme.com/assets/logo.png#v1"));
+        assert!(is_allowed_logo_url(
+            "https://media.licdn.com/dms/image/C4E0BAQ/company-logo_100_100/0"
+        ));
+    }
+
+    #[test]
+    fn allowed_logo_url_rejects_local_private_and_board_chrome_urls() {
+        assert!(!is_allowed_logo_url("http://127.0.0.1:47821/v1/health"));
+        assert!(!is_allowed_logo_url("http://localhost/logo.png"));
+        assert!(!is_allowed_logo_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(!is_allowed_logo_url("http://192.168.1.5/logo.png"));
+        assert!(!is_allowed_logo_url("http://[::1]/logo.png"));
+        assert!(!is_allowed_logo_url("http://[::ffff:127.0.0.1]/logo.png"));
+        assert!(!is_allowed_logo_url("https://user:pass@acme.com/logo.png"));
+        assert!(!is_allowed_logo_url("data:image/png;base64,AAAA"));
+        assert!(!is_allowed_logo_url("https://static.licdn.com/aero-v1/sc/h/icon.png"));
+        assert!(!is_allowed_logo_url("https://www.indeed.com/favicon.ico"));
+        assert!(!is_allowed_logo_url("https://boards.greenhouse.io/apple-touch-icon.png"));
+    }
 }

@@ -32,6 +32,14 @@ them.
 gliide looks for a newer release at launch and once a day and says so in the sidebar; **Restart to update**
 (Settings → About) installs it. Only a release signed with the project's update key installs.
 
+### Browser extension (optional)
+
+For bot-blocked or JavaScript-rendered job boards (Indeed, Glassdoor, LinkedIn when rate-limited, Workday/iCIMS/Taleo
+portals), the optional MV3 helper extension (`extension/`, for Chrome, Helium, Edge, Brave, Arc and Firefox) copies
+clean job posting text or sends postings directly to gliide over `127.0.0.1` (turn on **Settings → Sources → Browser
+extension**). See [`extension/README.md`](extension/README.md) to install from the latest release bundle or build from
+source.
+
 ## What leaves your machine
 
 Your bank, masters, drafts and applications stay in the local SQLite store and your export folder. The app's own
@@ -51,8 +59,9 @@ network requests are these (links you open, such as a posting or Maps, go to you
 | [GitHub](https://github.com/bubb4rd/gliide/releases) releases | At launch and once a day, unless Settings → About → Check for updates is off; Check now; Restart to update | A request for `latest.json` (and, when you update, the release's bundle). Nothing about you or your data |
 | GitHub's API (`api.github.com`) | The first launch on a new version, until its notes have shown once | A request for that version's release (its notes and picture). Nothing about you or your data |
 
-No telemetry, analytics or crash reporting: the app sends nothing about you or your usage to the project. Spoken
-practice is heard by macOS's speech recognition on this Mac only: the audio never leaves it. The webview
+No telemetry, analytics or crash reporting: the app sends nothing about you or your usage to the project. The optional
+browser extension talks only to `127.0.0.1` on your own machine (click-to-read via `activeTab`, no `<all_urls>` or
+hosted backend). Spoken practice is heard by macOS's speech recognition on this Mac only: the audio never leaves it. The webview
 runs under a Content Security Policy (`app.security.csp` in `app/src-tauri/tauri.conf.json`): scripts only from the
 app itself, and the only remote host it may reach is the map tiles'; everything else goes through the Rust side.
 
@@ -101,6 +110,7 @@ macOS warns on other Macs.
 | Document | What it covers |
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Stack, data model, model access through your own subscription (`claude -p`, `codex exec`, `agy -p`), scoring, change engine, rendering, roadmap |
+| [`docs/browser-extension.md`](docs/browser-extension.md) | Browser helper extension spec, loopback bridge security model, and milestones ([install guide](extension/README.md)) |
 | [`design/DESIGN.md`](design/DESIGN.md) | The "Paper & Ink" design system: tokens, components, motion, screen recipes |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Setup, the checks a pull request must pass, DCO sign-off |
 | [`AGENTS.md`](AGENTS.md) | The same rules, written for coding agents working in this repo |

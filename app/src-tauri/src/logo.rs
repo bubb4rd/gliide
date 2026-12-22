@@ -197,7 +197,8 @@ pub async fn fetch_from_url(app: Arc<App>, company: String, logo_url: String) {
     if k.is_empty() || k == "unnamed_company" {
         return;
     }
-    if !is_allowed_logo_url(&logo_url) {
+    let logo_url = logo_url.trim();
+    if !is_allowed_logo_url(logo_url) {
         fetch_logos(app).await;
         return;
     }
@@ -215,11 +216,19 @@ pub async fn fetch_from_url(app: Arc<App>, company: String, logo_url: String) {
         return;
     }
     let fetcher = HttpFetcher::new();
-    if let Ok(Some((bytes, _))) = fetcher.get_image(&logo_url, MAX_LOGO_BYTES).await
+    if let Ok(Some((bytes, _))) = fetcher.get_image(logo_url, MAX_LOGO_BYTES).await
         && let Some((encoded, media_type)) = as_logo(bytes).await
     {
         let stored = {
             let store = lock(&app.store);
+            if store
+                .logo_lookup(&k)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.found == LogoFound::Removed)
+            {
+                return;
+            }
             let ok = store
                 .put_fetched_logo(&k, &encoded, media_type, Stored::Site)
                 .unwrap_or(false);
@@ -710,8 +719,10 @@ mod tests {
         assert_eq!(list[0].site_url.as_deref(), Some("https://stripe.com/jobs/1"));
         assert_eq!(list[1].site_url, None);
 
-        // Remembered browser-clip logo hints filter board hosts and consume once taken.
+        // Remembered browser-clip logo hints filter board/private hosts and consume once taken.
         remember_url(&app, "p1", "https://boards.greenhouse.io/logo.png".into());
+        assert_eq!(take_remembered_url(&app, "p1"), None);
+        remember_url(&app, "p1", "http://127.0.0.1:47821/v1/health".into());
         assert_eq!(take_remembered_url(&app, "p1"), None);
         remember_url(
             &app,

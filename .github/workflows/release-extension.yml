@@ -1,0 +1,106 @@
+name: Release Extension
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing GitHub Release tag to attach zips to (e.g. v0.16.3; required when publish is true)"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Upload extension zips and checksums to the GitHub Release (default false: artifact-only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-extension-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: extension/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            extension/pnpm-lock.yaml
+            app/pnpm-lock.yaml
+
+      - name: Read extension version
+        id: meta
+        run: |
+          ver=$(node -p "require('./extension/package.json').version")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Extension version: $ver"
+
+      - name: Install shared app dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check and test
+        working-directory: extension
+        run: |
+          pnpm typecheck
+          pnpm test
+
+      - name: Package Chrome/Helium and Firefox bundles
+        working-directory: extension
+        run: |
+          pnpm zip
+          pnpm zip:firefox
+
+      - name: Stage release artifacts and checksums
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          mkdir -p dist-extension
+          for suffix in chrome firefox sources; do
+            file="extension/.output/gliide-extension-${ver}-${suffix}.zip"
+            test -f "$file" || { echo "Missing expected bundle: $file" >&2; exit 1; }
+            cp "$file" dist-extension/
+          done
+          (cd dist-extension && sha256sum *.zip > checksums-extension.txt)
+          ls -lh dist-extension/
+
+      - name: Upload extension artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gliide-extension-v${{ steps.meta.outputs.version }}
+          path: dist-extension/
+          if-no-files-found: error
+
+      - name: Attach bundles to GitHub Release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$tag" ]; then
+            echo "Specify a release tag (e.g. v0.16.3) when running workflow_dispatch with publish=true." >&2
+            exit 1
+          fi
+          gh release view "$tag" >/dev/null
+          gh release upload "$tag" \
+            dist-extension/*.zip \
+            dist-extension/checksums-extension.txt \
+            --clobber

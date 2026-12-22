@@ -58,6 +58,14 @@ Once the GitHub release `vX.Y.Z` exists with the macOS assets:
     --clobber
   ```
 
+## 4. Browser extension bundles
+
+Publishing a GitHub Release automatically triggers `.github/workflows/release-extension.yml`, which type-checks and
+tests `extension/`, packages the Chrome/Helium bundle (`gliide-extension-<version>-chrome.zip`), Firefox bundle
+(`gliide-extension-<version>-firefox.zip`), AMO source archive (`gliide-extension-<version>-sources.zip`), and
+`checksums-extension.txt`, and uploads them to the release. To attach them to an existing release manually, run
+**Actions → Release Extension → Run workflow** with `tag: vX.Y.Z` and `publish: true`.
+
 ## GitHub Actions secrets (`bubb4rd/gliide`)
 
 | Secret | Required for | Notes |

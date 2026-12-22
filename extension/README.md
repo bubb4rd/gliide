@@ -46,6 +46,8 @@ pnpm build:firefox   # Outputs unpacked Firefox MV3 build to .output/firefox-mv3
 
 ## Load Unpacked (Local Install)
 
+You can either download and unzip `gliide-extension-<version>-chrome.zip` / `gliide-extension-<version>-firefox.zip` from the [latest GitHub Release](https://github.com/bubb4rd/gliide/releases/latest), or build locally from source below.
+
 ### Chrome, Helium, Edge, Brave, Arc, Vivaldi
 
 1. Build the extension:
