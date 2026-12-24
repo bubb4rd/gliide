@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0
+
+- GitHub Sync now syncs user-uploaded company logos, fetched logos for your synced postings and applications, and removed-logo choices (`logos/index.json` + image files) with automatic three-way merge and instant UI refresh across devices.
+- Company logos now backfill automatically in the background for saved postings, applications, employer homepages, and browser-clipped postings (including LinkedIn clips once Extract discovers the company name).
+- GitHub Sync now bundles extracted job requirements and interview round preps with your synced postings and applications, and Gliide reuses synced requirements and analyses across devices and models without re-running Extract or Suggest.
+- Browser extension now clips external profiles (LinkedIn including sub-pages, GitHub, X, Bluesky, and portfolios) into Home chat as `@`-mentionable profiles with copy-ready profile suggestion cards, and moves its popup and options UI onto Svelte 5 with Paper & Ink tokens and editable raw-text previews.
+
 ## 0.16.3
 
 - Review chat now reads the tailored resume (including swapped entries) when placing and measuring edits, verifies that proposals still fit on one page, and can auto-apply verified edits.
