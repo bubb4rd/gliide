@@ -226,6 +226,84 @@ fn is_web(url: &Url) -> bool {
 }
 
 /// `url` is on a job board's host (or a subdomain of one).
+pub fn is_board_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| is_board(&u))
+}
+
+/// Whether `url` is a safe, non-board direct logo URL hint (e.g. from a browser clip). Allows `media.licdn.com`
+/// (LinkedIn company logos) while blocking job-board hosts and UI chrome CDNs (`static.licdn.com`).
+pub fn is_allowed_logo_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+    };
+    if !is_web(&parsed) || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if is_board(&parsed) {
+        return false;
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    !matches!(host.as_str(), "static.licdn.com" | "static.indeed.com")
+}
+
+/// Employer homepage URLs to inspect for site icons given a posting or application link: `https://{host}/`, plus the
+/// parent domain when `host` is a careers subdomain (`careers.acme.com` -> `https://acme.com/`). Empty when `url` is
+/// on a job board or isn't an http(s) URL.
+pub fn employer_homepages(url: &str) -> Vec<String> {
+    const CAREERS_PREFIXES: &[&str] = &[
+        "careers.",
+        "jobs.",
+        "apply.",
+        "hire.",
+        "talent.",
+        "work.",
+        "join.",
+        "boards.",
+        "recruit.",
+        "recruiting.",
+    ];
+    const SECOND_LEVEL_TLDS: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "com.br", "co.jp", "co.nz", "co.in",
+        "co.za", "com.sg", "com.mx",
+    ];
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return Vec::new();
+    };
+    if !is_web(&parsed) || is_board(&parsed) {
+        return Vec::new();
+    }
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if !host_clean.contains('.') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(origin) = Url::parse(&format!("{}://{host_clean}/", parsed.scheme())) {
+        out.push(origin.into());
+    }
+    for prefix in CAREERS_PREFIXES {
+        if let Some(parent) = host_clean.strip_prefix(prefix)
+            && parent.contains('.')
+            && !SECOND_LEVEL_TLDS.contains(&parent)
+            && let Ok(parent_url) = Url::parse(&format!("https://{parent}/"))
+            && !is_board(&parent_url)
+        {
+            let s: String = parent_url.into();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// `url` is on a job board's host (or a subdomain of one).
 fn is_board(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;

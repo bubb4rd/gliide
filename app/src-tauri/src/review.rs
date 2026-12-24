@@ -145,11 +145,20 @@ async fn make_review(
     let route = settings.route(Feature::Suggestions.role());
     let model = &route.model;
     let analysis = single_flight(app, &format!("suggest {model} {key}"), async |joined| {
-        // Joined: the call waited for made the answer, fresh or not.
+        // Joined: the call waited for made the answer, fresh or not. Otherwise reuse an existing/synced analysis for
+        // this input (preferring the active model, then any model for the same key, then an analysis matching the
+        // exact posting + bank_rev + master_rev + mode so synced reviews never re-run Suggest unnecessarily).
         let cached = if fresh && !joined {
             None
         } else {
-            lock(&app.store).analysis(&key, model)?
+            let store = lock(&app.store);
+            match store.analysis(&key, model)? {
+                Some(a) => Some(a),
+                None => match store.analysis_for_key(&key)? {
+                    Some(a) => Some(a),
+                    None => store.analysis_for_revs(job, &bank_rev, &master.id, &master_rev, mode)?,
+                },
+            }
         };
         if let Some(a) = cached {
             lock(&app.store).touch_analysis(&a.id)?;
@@ -2966,5 +2975,120 @@ mod tests {
             [d("cut", "mine")]
         );
         assert!(displaced(&changes, &states, &["gone".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn synced_job_reuses_requirements_and_analysis_across_different_models_offline() {
+        use std::sync::Arc;
+
+        use resume_core::change::Mode as CoreMode;
+        use resume_core::suggestions::Suggestions;
+        use resume_core::{Posting, Requirements, migrate_v1};
+        use resume_llm::suggest::SuggestInput;
+        use resume_pipeline::{extract_key, suggest_key};
+        use resume_store::{NewAnalysis, Store};
+
+        use super::start_review;
+        use crate::jobs;
+        use crate::state::App;
+
+        // Device A: extract with `sonnet`, suggest with `sonnet`, upload logo, export GitHub snapshot.
+        let device_a = Store::open_in_memory().unwrap();
+        let v1: Resume = serde_json::from_str(include_str!(
+            "../../../fixtures/banks/jane-doe.v1.json"
+        ))
+        .unwrap();
+        let migrated = migrate_v1(&v1);
+        let bank_rev = device_a.put_bank(&migrated.bank).unwrap();
+        let master_rev = device_a.put_master(&migrated.master).unwrap();
+
+        let posting = Posting::pasted("Junior SWE at Northwind. Rust, Postgres, Git.".into());
+        let posting_id = device_a.put_posting(&posting).unwrap();
+        let req: Requirements = serde_json::from_str(include_str!(
+            "../../../fixtures/requirements/sonnet/northwind-jr-swe.json"
+        ))
+        .unwrap();
+        let sug: Suggestions = serde_json::from_str(include_str!(
+            "../../../fixtures/suggestions/jane-doe/northwind-jr-swe.json"
+        ))
+        .unwrap();
+        let ext_key = extract_key(&posting);
+        device_a
+            .put_requirements(&posting_id, &ext_key, "sonnet", &req, 6_000)
+            .unwrap();
+        let resume = resolve(&migrated.bank, &migrated.master).unwrap();
+        let candidates =
+            resume_pipeline::candidates(&migrated.bank, &migrated.master, &req, CoreMode::BankAware);
+        let sug_key = suggest_key(
+            &SuggestInput {
+                posting: &posting,
+                requirements: &req,
+                resume: &resume,
+                bank: &migrated.bank,
+                candidates: &candidates,
+            },
+            CoreMode::BankAware,
+        );
+        let analysis = device_a
+            .put_analysis(&NewAnalysis {
+                posting_id: &posting_id,
+                bank_rev: &bank_rev,
+                master_id: &migrated.master.id,
+                master_rev: &master_rev,
+                mode: CoreMode::BankAware,
+                key: &sug_key,
+                model: "sonnet",
+                agent: "claude",
+                suggestions: &sug,
+                latency_ms: 12_000,
+            })
+            .unwrap();
+        device_a
+            .put_logo("northwind_traders", b"<svg/>", "image/svg+xml")
+            .unwrap();
+
+        let snap = resume_sync::export(&device_a).unwrap();
+
+        // Device B: restore into a fresh store and configure a completely different model + bogus agent binary path
+        // so ANY attempt to call an LLM would immediately fail.
+        let device_b = Store::open_in_memory().unwrap();
+        resume_sync::import(&device_b, &snap, resume_sync::ImportMode::Replace).unwrap();
+        let app = Arc::new(App::new(device_b, Box::new(|_| {})).unwrap());
+        let mut settings = app.settings();
+        settings.agents.claude.path = Some("/nonexistent/claude-must-not-run".into());
+        settings.agents.claude.models.read = "different-read-model".into();
+        settings.agents.claude.models.tailor = "different-tailor-model".into();
+        app.put_settings(&settings).unwrap();
+
+        // Opening the synced job and starting its review must succeed offline with zero LLM calls!
+        let opened = jobs::open_job(&app, &posting_id).await.unwrap();
+        assert_eq!(opened.head.company, req.company);
+
+        let review_view = start_review(&app, &posting_id, None, false).await.unwrap();
+        assert_eq!(review_view.id, analysis.id);
+        assert_eq!(review_view.model, "sonnet");
+
+        // Logo also arrived cleanly without network calls.
+        let synced_logos = crate::logo::logos(&app).unwrap();
+        assert!(synced_logos.iter().any(|l| l.key == "northwind_traders"));
+
+        // Even when a synced analysis has a mismatched `suggest_key` (e.g. restored from an older backup before
+        // `requirements` synced, or across a prompt tweak), `analysis_for_revs` still reuses it offline as long as
+        // the posting, bank revision, master revision, and mode match.
+        let device_c = Store::open_in_memory().unwrap();
+        resume_sync::import(&device_c, &snap, resume_sync::ImportMode::Replace).unwrap();
+        device_c
+            .conn()
+            .execute(
+                "UPDATE analyses SET key = 'older-suggest-key' WHERE id = ?1",
+                [&analysis.id],
+            )
+            .unwrap();
+        let app_c = Arc::new(App::new(device_c, Box::new(|_| {})).unwrap());
+        let mut s_c = app_c.settings();
+        s_c.agents.claude.path = Some("/nonexistent/claude-must-not-run".into());
+        app_c.put_settings(&s_c).unwrap();
+        let rev_c = start_review(&app_c, &posting_id, None, false).await.unwrap();
+        assert_eq!(rev_c.id, analysis.id);
     }
 }

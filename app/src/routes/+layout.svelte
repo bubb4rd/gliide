@@ -32,6 +32,7 @@
     dismissWhatsNew,
     onClip,
     onNotification,
+    onProfileClip,
     startupProblem,
     whatsNew,
     type AgentStatus,
@@ -163,7 +164,8 @@
           .finally(() => (ready = true));
         void feed.refresh();
         void home.refreshThreads();
-        // A round's banner clicked: its job (or its debrief). A browser clip: prepend and open its job.
+        void home.refreshProfiles();
+        // A round's banner clicked: its job (or its debrief). A browser clip: prepend and open its job, or attach profile in Home chat.
         stops = Promise.all([
           feed.listen(),
           app.listen(),
@@ -172,6 +174,10 @@
           onClip((job) => {
             app.acceptClip(job);
             if (!app.setupDue) void goto(`/jobs/${job.id}`);
+          }),
+          onProfileClip((ev) => {
+            home.acceptProfileClip(ev);
+            if (!app.setupDue && path !== "/") void goto("/");
           }),
         ]);
       });

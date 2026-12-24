@@ -149,6 +149,7 @@
       undoable: false,
       route: "/bank",
       resultNote: null,
+      copyText: null,
     },
     {
       id: "demo-2",
@@ -166,6 +167,7 @@
       undoable: false,
       route: "/bank",
       resultNote: null,
+      copyText: null,
     },
     {
       id: "demo-3",
@@ -186,6 +188,7 @@
       undoable: true,
       route: "/masters",
       resultNote: "Fits on 1 page",
+      copyText: null,
     },
     {
       id: "demo-4",
@@ -203,6 +206,7 @@
       undoable: false,
       route: null,
       resultNote: null,
+      copyText: null,
     },
     {
       id: "demo-5",
@@ -220,6 +224,55 @@
       undoable: false,
       route: null,
       resultNote: "Undone",
+      copyText: null,
+    },
+    {
+      id: "demo-6",
+      index: 6,
+      domain: "profile",
+      breadcrumb: "LinkedIn · Headline",
+      title: "Update headline to include backend Rust and Security+",
+      why: "Aligns your LinkedIn headline with your bank projects and target postings.",
+      state: "pending",
+      destructive: false,
+      dependsOn: [],
+      lines: [
+        { kind: "add", label: "Suggested", text: "Software Engineer | Rust · TypeScript · CompTIA Security+" },
+      ],
+      tweakable: true,
+      editable: {
+        title: "Update headline to include backend Rust and Security+",
+        subtitle: null,
+        place: null,
+        dates: null,
+        url: null,
+        text: "Software Engineer | Rust · TypeScript · CompTIA Security+",
+        items: null,
+        removeItems: null,
+        tags: null,
+      },
+      undoable: false,
+      route: null,
+      resultNote: null,
+      copyText: "Software Engineer | Rust · TypeScript · CompTIA Security+",
+    },
+    {
+      id: "demo-7",
+      index: 7,
+      domain: "profile",
+      breadcrumb: "LinkedIn · Education",
+      title: "Remove Lincoln High School",
+      why: "Superseded by your Computer Science degree and software engineering internships.",
+      state: "pending",
+      destructive: false,
+      dependsOn: [],
+      lines: [{ kind: "remove", label: "Remove", text: "Lincoln High School" }],
+      tweakable: false,
+      editable: null,
+      undoable: false,
+      route: null,
+      resultNote: null,
+      copyText: null,
     },
   ]);
 
@@ -2857,14 +2910,32 @@
 
     <section class="group">
       <h2 class="title">Action card</h2>
-      <p class="meta">Reviewable workspace proposals for the Home agent: pending, destructive, inline tweak, accepted (with undo), rejected and undone.</p>
+      <p class="meta">Reviewable workspace proposals and copy-ready profile suggestions for the Home agent: pending, destructive, inline tweak, copyable profile edit, removal, accepted/done (with undo), rejected and undone.</p>
       <div class="action-cards">
         {#each demoCards as c, i (c.id)}
           <ActionCard
             card={c}
-            onaccept={() => (demoCards[i] = { ...c, state: "accepted", undoable: true, resultNote: "Applied in specimen" })}
+            onaccept={() =>
+              (demoCards[i] = {
+                ...c,
+                state: "accepted",
+                undoable: true,
+                resultNote: c.domain === "profile" ? "Marked done" : "Applied in specimen",
+              })}
             onreject={() => (demoCards[i] = { ...c, state: "rejected" })}
+            oncopy={(text) => toast(`Copied: ${text.slice(0, 48)}`)}
             ontweak={(patch) => {
+              if (c.domain === "profile") {
+                const text = patch.text ?? c.editable?.text ?? "";
+                demoCards[i] = {
+                  ...c,
+                  title: patch.title ?? c.title,
+                  editable: c.editable ? { ...c.editable, ...patch } : null,
+                  lines: [{ kind: "add", label: "Suggested", text }],
+                  copyText: text || null,
+                };
+                return;
+              }
               const title = patch.title ?? c.editable?.title ?? c.title;
               const dates = patch.dates ?? c.editable?.dates ?? "";
               demoCards[i] = {
@@ -2877,7 +2948,11 @@
                 ],
               };
             }}
-            onundo={() => (demoCards[i] = { ...c, state: "undone", undoable: false, resultNote: "Undone" })}
+            onundo={() =>
+              (demoCards[i] =
+                c.domain === "profile"
+                  ? { ...c, state: "pending", undoable: false, resultNote: null }
+                  : { ...c, state: "undone", undoable: false, resultNote: "Undone" })}
             onopen={(r) => toast(`Would open ${r}`)}
           />
         {/each}

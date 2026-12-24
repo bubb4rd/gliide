@@ -16,6 +16,7 @@ import {
   logos,
   logoUrl,
   models as servedModels,
+  onLogos,
   onProgress,
   onUpdate,
   restoreRounds,
@@ -365,13 +366,14 @@ class AppStore {
     return modelName(served);
   }
 
-  /** Keeps `calls` and `update` current until the returned function runs. */
+  /** Keeps `calls`, `update`, and fetched/synced `logos` current until the returned function runs. */
   async listen(): Promise<() => void> {
     let stops: (() => void)[];
     try {
       stops = await Promise.all([
         onProgress((calls) => (this.calls = calls)),
         onUpdate((status) => (this.update = status)),
+        onLogos(() => void this.refreshLogos()),
       ]);
     } catch (e) {
       console.error(`events: ${appError(e).message}`);

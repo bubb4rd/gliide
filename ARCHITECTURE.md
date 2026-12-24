@@ -785,17 +785,20 @@ it. The UI loads it from `logo://localhost/<key>?v=<set at>` (cached for good: a
 `companyKey`, and `logos()` lists the keys with a logo. Tauri takes files dropped on the window, so the page hit-tests
 `onDragDropEvent`'s position against `data-logo-drop` targets.
 
-**Feed jobs' logos (built).** freehire's logo first, then the company's own site. `logo::fetch_logos` runs in the
-background after each pull and each check, one run at a time, over the companies the feed shows (skipped and
-dismissed rows left out; Extract's name once checked, else freehire's), one company at a time:
+**Fetched, synced, and backfilled logos (built).** `logo::fetch_logos` runs in the background on startup, after sync
+pulls/restores, after adding/clipping postings or extracting company names, and after feed pulls/checks, one run at a
+time over every due company shown in saved postings, applications, and the feed:
 
-1. `https://logo.freehire.me/{name}` (the name percent-encoded, as freehire's pages and job JSON-LD link it): 96px
+1. Direct first-party `logoUrl` hint from the browser helper extension (`logo::fetch_from_url`, skipping board hosts
+   and UI chrome CDNs), or first-party employer homepage icons (`resume_ingest::logos::employer_homepages` +
+   `icon_links`, trying both the host and parent domain for `careers.`/`jobs.` subdomains when the posting/application
+   URL isn't on a job board).
+2. Else `https://logo.freehire.me/{name}` (the name percent-encoded, as freehire's pages and job JSON-LD link it): 96px
    WebP, 404 when freehire has none. It goes by name, so a same-named company can get the wrong logo; **Remove** in
-   the job header's logo panel fixes one.
-2. Else the company's website from `GET /companies/{company_slug}` (`data.company.company_info.website`; the slug is
-   on each search result, so rows pulled before it was kept have none), then its homepage's icons
-   (`resume_ingest::logos::icon_links`, below): the first that decodes at 32px or more on its longer side. The site
-   not answering is no icon found.
+   the job header's logo panel fixes one and syncs the removal tombstone across devices.
+3. Else the company's website from `GET /companies/{company_slug}` (`data.company.company_info.website`; the slug is
+   on each search result), then its homepage's icons (`resume_ingest::logos::icon_links`): the first that decodes at
+   32px or more on its longer side. The site not answering is no icon found.
 
 On a feed of 52 companies (October 2026), freehire had a logo for 42, and 7 of the other 10 have no website there
 either, so the site route is for companies freehire knows the site of but has no logo for (through it, seven
@@ -804,9 +807,11 @@ companies' sites each gave their mark in 2.5–7 s).
 Images are read with `HttpFetcher::get_image` (`image/*` only, ≤ 512 KB) and stored like a logo you set, in
 `companies` with `source` `freehire` or `site` (yours is `yours`); a fetched logo never replaces yours. Each lookup is
 recorded in `logo_lookups` (found: `freehire`, `site`, `none`, or `removed`): a company is looked up again after 90
-days (14 when nothing was found), and never after you removed its fetched logo. Every logo stored sends the `feed`
-event, which reloads the feed and the logos. Failing to reach freehire ends the run quietly (the next one retries);
-it never shows as the feed's error.
+days (14 when nothing was found), and never after you removed its fetched logo. Every logo stored or synced emits the
+`logos` event, which reloads `app.logos` across every screen. GitHub Sync projects all user-set logos (`yours`),
+fetched logos referenced by synced postings/applications, and `removed` tombstones into `logos/index.json` +
+`logos/<key>.<ext>` (leaving unreferenced local feed logos local) so restored devices render company marks immediately
+offline. Failing to reach freehire ends the run quietly (the next one retries); it never shows as the feed's error.
 
 **Sources.** Feed jobs: freehire's logo, then the company's own site through freehire's company website, as above;
 freehire already knows its own feed jobs. Postings you paste and imported applications: by hand for now, then the

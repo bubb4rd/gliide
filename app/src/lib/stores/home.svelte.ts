@@ -8,8 +8,10 @@ import {
   cancel,
   exportMasterPdf,
   homeAccept,
+  homeDeleteProfile,
   homeDeleteThread,
   homePinThread,
+  homeProfiles,
   homeReject,
   homeRenameThread,
   homeSend,
@@ -17,10 +19,12 @@ import {
   homeThreads,
   homeTweak,
   homeUndo,
+  type ClippedProfileDto,
   type HomeActionPatch,
   type HomeMention,
   type HomeThreadRow,
   type HomeThreadView,
+  type ProfileClipEvent,
 } from "$lib/api";
 import { toast } from "$lib/ui/toast.svelte";
 import { app } from "./app.svelte";
@@ -29,6 +33,8 @@ class HomeStore {
   /** Saved Home chat threads, pinned first then newest updated first. */
   threads = $state<HomeThreadRow[]>([]);
   threadsLoaded = $state(false);
+  /** Remembered clipped profiles (LinkedIn, GitHub, portfolios, etc.) newest updated first. */
+  profiles = $state<ClippedProfileDto[]>([]);
   /** Currently open thread on `/`, or `null` for a fresh landing canvas. */
   active = $state<HomeThreadView | null>(null);
   /** Optimistic user message shown while `homeSend` is in flight. */
@@ -40,8 +46,10 @@ class HomeStore {
   searchOpen = $state(false);
   /** Whether the split Desk preview pane is shown when the active thread touches a master. */
   previewOpen = $state(true);
-  /** Pending prefill text pushed from outside the composer (e.g., a dropped `.ics` invite). */
+  /** Pending prefill text pushed from outside the composer (e.g., a dropped `.ics` invite or clipped profile). */
   pendingDraft = $state<string | null>(null);
+  /** Pending mention chips pushed from outside the composer (e.g., a clipped profile from the browser extension). */
+  pendingMentions = $state<HomeMention[]>([]);
 
   /** Pushes `text` into the currently mounted Home composer. */
   queueDraft(text: string) {
@@ -55,6 +63,20 @@ class HomeStore {
     return next;
   }
 
+  /** Pushes a mention chip into the currently mounted Home composer. */
+  queueMention(mention: HomeMention) {
+    if (!this.pendingMentions.some((m) => m.kind === mention.kind && m.id === mention.id)) {
+      this.pendingMentions = [...this.pendingMentions, mention];
+    }
+  }
+
+  /** Consumes any queued mention chips. */
+  takeMentions(): HomeMention[] {
+    const next = this.pendingMentions;
+    this.pendingMentions = [];
+    return next;
+  }
+
   async refreshThreads() {
     try {
       this.threads = await homeThreads();
@@ -62,6 +84,41 @@ class HomeStore {
     } catch (e) {
       console.error(`homeThreads: ${appError(e).message}`);
     }
+  }
+
+  async refreshProfiles() {
+    try {
+      this.profiles = await homeProfiles();
+    } catch (e) {
+      console.error(`homeProfiles: ${appError(e).message}`);
+    }
+  }
+
+  async deleteProfile(id: string) {
+    try {
+      this.profiles = await homeDeleteProfile(id);
+      toast("Removed saved profile");
+    } catch (e) {
+      toast(appError(e).message, { tone: "danger" });
+    }
+  }
+
+  /** Accepts a profile clipped from the browser extension: updates remembered list, attaches mention chip, toasts. */
+  acceptProfileClip(ev: ProfileClipEvent) {
+    this.profiles = [ev.profile, ...this.profiles.filter((p) => p.id !== ev.profile.id)];
+    this.queueMention({ kind: "profile", id: ev.profile.id, label: ev.profile.label });
+    const section = formatSectionKey(ev.sectionKey);
+    if (!this.active && !this.pendingDraft) {
+      this.queueDraft(
+        `Review my ${ev.profile.label} against my experience bank, master resumes, and saved jobs, and suggest high-impact edits.`,
+      );
+    }
+    const detail = section
+      ? `Attached ${ev.profile.label} (${section}) to chat`
+      : ev.updated
+        ? `Updated ${ev.profile.label} in chat`
+        : `Attached ${ev.profile.label} to chat`;
+    toast(detail, { tone: "gain" });
   }
 
   /** Opens thread `id` (or refreshes it if already open). */
@@ -242,3 +299,14 @@ class HomeStore {
 }
 
 export const home = new HomeStore();
+
+function formatSectionKey(key: string): string {
+  const clean = key.trim().toLowerCase();
+  if (!clean || clean === "main") return "";
+  const part = clean.startsWith("details/") ? clean.slice("details/".length) : clean;
+  return part
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}

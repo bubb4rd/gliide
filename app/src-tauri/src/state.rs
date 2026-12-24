@@ -23,8 +23,8 @@ use tokio::task::AbortHandle;
 use crate::benchmark::BenchRun;
 use crate::dto::{
     AgentsSettings, Backdrop, BenchRunStatus, ErrorKind, ExtensionSettings, Feature, FeedStatus,
-    JobRow, Mode, Notifications, Progress, Routes, Settings, Stage, StartupKind, StartupProblem,
-    Theme,
+    JobRow, Mode, Notifications, ProfileClipEvent, Progress, Routes, Settings, Stage, StartupKind,
+    StartupProblem, Theme,
 };
 use crate::error::{AppError, Result};
 use crate::export;
@@ -57,6 +57,10 @@ pub enum Event<'a> {
     Benchmark(&'a BenchRunStatus),
     /// `clip`: a job posting arrived from the browser helper extension.
     Clip(&'a JobRow),
+    /// `profile-clip`: a profile or social bio arrived from the browser helper extension for Home chat.
+    ProfileClip(&'a ProfileClipEvent),
+    /// `logos`: one or more company logos were fetched or synced into the local store.
+    Logos,
 }
 
 /// How the app tells the UI (Tauri's events; a no-op or a log without the webview).
@@ -92,6 +96,9 @@ pub struct App {
     pub store_path: Option<PathBuf>,
     /// Serializes GitHub sync operations so two pulls/pushes never race.
     pub sync_lane: tokio::sync::Mutex<()>,
+    /// Direct first-party `logoUrl` hints captured from the browser extension for postings whose company name isn't
+    /// known until Extract runs (e.g. LinkedIn clips), keyed by `posting_id`.
+    pub pending_logo_urls: Mutex<HashMap<String, String>>,
     /// Settings → Benchmark's run (benchmark.rs).
     pub benchmark: Mutex<BenchRun>,
     pub emit: Emit,
@@ -181,6 +188,7 @@ impl App {
             feed_lock: None,
             store_path: None,
             sync_lane: tokio::sync::Mutex::new(()),
+            pending_logo_urls: Mutex::new(HashMap::new()),
             benchmark: Mutex::new(BenchRun::default()),
             emit,
         };

@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use resume_core::bank::{Fact, FactKind, FactSource};
 use resume_core::story::{Story, StoryKind, StorySource, StoryTheme};
-use resume_core::{Bank, Master, Resume, migrate_v1};
-use resume_store::{AppStatus, Application, Round, RoundState, Store};
+use resume_core::{Bank, Master, Posting, Requirements, Resume, migrate_v1};
+use resume_store::{AppStatus, Application, LogoFound, LogoSource, Prep, Round, RoundState, Store};
 use resume_sync::{
     ConflictChoice, HeadCheck, ImportMode, Remote, RemoteTree, RepoInfo, RepoRef, SyncError,
     SyncOutcome, TreeUpdate, connect_existing_repo, connect_new_repo, content_hash, export,
@@ -634,4 +634,158 @@ async fn story_conflict_keep_both_creates_copy_and_human_edit_merges_with_local_
     assert!(matches!(&err, SyncError::Validation { path, .. } if path == "bank.json"));
     // Local unsynced app is still completely intact!
     assert!(mac_a.application("app-local-safe").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn logos_requirements_and_preps_merge_cleanly_across_devices() {
+    let (remote, mac_a, mac_b) = synced_pair().await;
+    let empty = BTreeMap::new();
+
+    // Seed a shared posting + application + round + initial fetched logo on Mac A, then pull onto Mac B.
+    let posting_id = mac_a
+        .put_posting(&Posting::pasted("Rust Engineer at Northwind.".to_owned()))
+        .unwrap();
+    mac_a
+        .put_application(&Application {
+            posting_id: Some(posting_id.clone()),
+            ..app("app-nw", "Northwind", AppStatus::Interviewing)
+        })
+        .unwrap();
+    mac_a
+        .put_round(&Round {
+            id: "round-nw-1".into(),
+            application_id: "app-nw".into(),
+            kind: "technical".into(),
+            starts_at: Some("2026-12-20T16:00:00Z".into()),
+            minutes: Some(45),
+            with: "Alex".into(),
+            place: "Zoom".into(),
+            notes: String::new(),
+            state: RoundState::Upcoming,
+            debriefed_at: None,
+            updated_at: String::new(),
+        })
+        .unwrap();
+    mac_a
+        .put_fetched_logo("northwind", b"FETCHED-V1", "image/png", LogoSource::Freehire)
+        .unwrap();
+    sync_now(&mac_a, &remote, &empty, "seed posting and logo")
+        .await
+        .unwrap();
+    sync_now(&mac_b, &remote, &empty, "pull seed")
+        .await
+        .unwrap();
+    assert_eq!(mac_b.logo("northwind").unwrap().unwrap().bytes, b"FETCHED-V1");
+
+    // Diverge!
+    // Mac B: uploads a custom (`yours`) logo for Northwind, adds a logo for Acme, extracts requirements with
+    // `gpt-6-luna`, and writes a round prep `prep-b`.
+    let req_base: Requirements = serde_json::from_str(include_str!(
+        "../../../fixtures/requirements/sonnet/northwind-jr-swe.json"
+    ))
+    .unwrap();
+    mac_b
+        .put_logo("northwind", b"<svg>custom</svg>", "image/svg+xml")
+        .unwrap();
+    mac_b.put_logo("acme", b"ACME-PNG", "image/png").unwrap();
+    mac_b
+        .put_requirements(&posting_id, "k-extract", "gpt-6-luna", &req_base, 8_000)
+        .unwrap();
+    mac_b
+        .put_prep(&Prep {
+            key: "prep-b".into(),
+            round_id: "round-nw-1".into(),
+            json: serde_json::json!({ "focus": "From Mac B", "questions": [], "gaps": [], "ask_them": [] })
+                .to_string(),
+            model: "gpt-6-luna".into(),
+            at: String::new(),
+        })
+        .unwrap();
+    sync_now(&mac_b, &remote, &empty, "mac b updates")
+        .await
+        .unwrap();
+
+    // Mac A (before pulling Mac B): refreshes fetched logo for Northwind (should lose to Mac B's `yours`!),
+    // adds a logo for Globex, records a `removed` tombstone for BadCo, extracts requirements with `sonnet`,
+    // and writes a round prep `prep-a`.
+    mac_a
+        .put_fetched_logo("northwind", b"FETCHED-V2", "image/png", LogoSource::Site)
+        .unwrap();
+    mac_a
+        .put_logo("globex", b"GLOBEX-PNG", "image/png")
+        .unwrap();
+    mac_a
+        .put_logo_lookup("badco", LogoFound::Removed)
+        .unwrap();
+    mac_a
+        .put_requirements(&posting_id, "k-extract", "sonnet", &req_base, 6_000)
+        .unwrap();
+    mac_a
+        .put_prep(&Prep {
+            key: "prep-a".into(),
+            round_id: "round-nw-1".into(),
+            json: serde_json::json!({ "focus": "From Mac A", "questions": [], "gaps": [], "ask_them": [] })
+                .to_string(),
+            model: "sonnet".into(),
+            at: String::new(),
+        })
+        .unwrap();
+
+    let merged = sync_now(&mac_a, &remote, &empty, "merge logos reqs preps")
+        .await
+        .unwrap();
+    assert!(matches!(merged, SyncOutcome::MergedAndPushed { .. }));
+
+    // Mac A has Mac B's `yours` SVG for Northwind (beating Mac A's fetched update), both Acme and Globex logos,
+    // BadCo's removed tombstone, BOTH models' requirements, and BOTH round preps!
+    let nw = mac_a.logo("northwind").unwrap().unwrap();
+    assert_eq!(nw.source, LogoSource::Yours);
+    assert_eq!(nw.media_type, "image/svg+xml");
+    assert_eq!(nw.bytes, b"<svg>custom</svg>");
+    assert_eq!(mac_a.logo("acme").unwrap().unwrap().bytes, b"ACME-PNG");
+    assert_eq!(mac_a.logo("globex").unwrap().unwrap().bytes, b"GLOBEX-PNG");
+    assert_eq!(
+        mac_a.logo_lookup("badco").unwrap().unwrap().found,
+        LogoFound::Removed
+    );
+    assert!(
+        mac_a
+            .requirements("k-extract", "sonnet")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        mac_a
+            .requirements("k-extract", "gpt-6-luna")
+            .unwrap()
+            .is_some()
+    );
+    assert!(mac_a.prep("prep-a").unwrap().is_some());
+    assert!(mac_a.prep("prep-b").unwrap().is_some());
+
+    // Pull onto Mac B and verify everything converged, then delete the last logo and confirm deletion propagates!
+    sync_now(&mac_b, &remote, &empty, "pull merged")
+        .await
+        .unwrap();
+    assert_eq!(mac_b.logo("globex").unwrap().unwrap().bytes, b"GLOBEX-PNG");
+    assert_eq!(
+        mac_b.logo_lookup("badco").unwrap().unwrap().found,
+        LogoFound::Removed
+    );
+    assert!(mac_b.requirements("k-extract", "sonnet").unwrap().is_some());
+    assert!(mac_b.prep("prep-a").unwrap().is_some());
+
+    // Remove every logo on Mac B and push; Mac A pulling must prune them cleanly.
+    mac_b.remove_logo("northwind").unwrap();
+    mac_b.remove_logo("acme").unwrap();
+    mac_b.remove_logo("globex").unwrap();
+    sync_now(&mac_b, &remote, &empty, "remove all logos")
+        .await
+        .unwrap();
+    sync_now(&mac_a, &remote, &empty, "pull logo deletions")
+        .await
+        .unwrap();
+    assert!(mac_a.logo("northwind").unwrap().is_none());
+    assert!(mac_a.logo("acme").unwrap().is_none());
+    assert!(mac_a.logo("globex").unwrap().is_none());
 }

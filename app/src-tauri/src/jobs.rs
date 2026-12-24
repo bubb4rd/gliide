@@ -33,7 +33,7 @@ pub fn jobs(app: &App) -> Result<Vec<JobRow>> {
 /// Reads `input` (a link or the posting's text) into a posting; the same text read again is the same posting.
 pub async fn add_job(app: &Arc<App>, input: &str) -> Result<JobRow> {
     let posting = resume_ingest::read(input).await?;
-    blocking(app, move |app| {
+    let row = blocking(app, move |app| {
         let row = {
             let store = lock(&app.store);
             let id = store.put_posting(&posting)?;
@@ -41,7 +41,11 @@ pub async fn add_job(app: &Arc<App>, input: &str) -> Result<JobRow> {
         };
         job_row(app, &row, app.masters_now()?.as_ref())
     })
-    .await
+    .await?;
+    if !row.company_key.is_empty() {
+        tokio::spawn(crate::logo::fetch_logos(Arc::clone(app)));
+    }
+    Ok(row)
 }
 
 /// Stores a job posting captured from the user's browser tab via the helper extension.
@@ -116,6 +120,7 @@ pub async fn open_job(app: &Arc<App>, job: &str) -> Result<JobView> {
 /// Deletes the posting (its reviews too; its application stays, without the link to it). Every posting left.
 pub fn delete_job(app: &App, job: &str) -> Result<Vec<JobRow>> {
     app.cancel(job);
+    crate::logo::forget_url(app, job);
     {
         let mut review = lock(&app.review);
         if review.as_ref().is_some_and(|r| r.posting_id == job) {
@@ -195,18 +200,47 @@ pub fn posting(app: &App, job: &str) -> Result<PostingRow> {
         .ok_or_else(AppError::no_posting)
 }
 
-/// The posting's requirements: from the store when this text, prompt and model were extracted before, else one
-/// Extract call (cancellable under the posting's id, its usage recorded under `feature`), joined by any asking for the
-/// same while it runs.
+/// The posting's requirements: from the store when this text and prompt were extracted before (preferring the active
+/// model, else reusing any stored/synced extraction for the same key so synced jobs never re-extract on another
+/// device), else one Extract call (cancellable under the posting's id, its usage recorded under `feature`), joined by
+/// any asking for the same while it runs.
 pub async fn requirements(app: &Arc<App>, row: &PostingRow, feature: Feature) -> Result<Requirements> {
     let route = app.route(feature);
     let model = &route.model;
     let key = extract_key(&row.posting);
-    single_flight(app, &format!("extract {model} {key}"), async |_| {
-        if let Some(req) = lock(&app.store).requirements(&key, model)? {
+    single_flight(app, &format!("extract {key}"), async |_| {
+        let cached = {
+            let store = lock(&app.store);
+            match store.requirements(&key, model)? {
+                Some(req) => Some(req),
+                None => store.requirements_for_key(&key)?,
+            }
+        };
+        if let Some(req) = cached {
+            if let Some(url) = crate::logo::take_remembered_url(app, &row.id)
+                && !crate::logo::key(&req.company).is_empty()
+            {
+                tokio::spawn(crate::logo::fetch_from_url(
+                    Arc::clone(app),
+                    req.company.clone(),
+                    url,
+                ));
+            }
             return Ok(req);
         }
-        let llm = app.llm(&route, feature).await?;
+        let llm = match app.llm(&route, feature).await {
+            Ok(llm) => llm,
+            Err(err) => {
+                // If an agent isn't available on this device (e.g. read-only restored machine), reuse any previously
+                // synced requirements stored for this posting rather than failing to open it.
+                if err.kind == crate::dto::ErrorKind::Agent
+                    && let Some(req) = lock(&app.store).latest_requirements(&row.id)?
+                {
+                    return Ok(req);
+                }
+                return Err(err);
+            }
+        };
         let posting = row.posting.clone();
         let m = model.clone();
         let (req, out) = model_call(app, &row.id, Stage::Extracting, async move {
@@ -221,6 +255,18 @@ pub async fn requirements(app: &Arc<App>, row: &PostingRow, feature: Feature) ->
             &req,
             out.latency().as_millis() as u64,
         )?;
+        let hint = crate::logo::take_remembered_url(app, &row.id);
+        if !crate::logo::key(&req.company).is_empty() {
+            if let Some(url) = hint {
+                tokio::spawn(crate::logo::fetch_from_url(
+                    Arc::clone(app),
+                    req.company.clone(),
+                    url,
+                ));
+            } else {
+                tokio::spawn(crate::logo::fetch_logos(Arc::clone(app)));
+            }
+        }
         Ok(req)
     })
     .await

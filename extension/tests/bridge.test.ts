@@ -7,6 +7,7 @@ import {
   loadSettings,
   saveSettings,
   sendClip,
+  sendProfileClip,
   setCachedPort,
   type BridgeDeps,
   type StorageAreaLike,
@@ -17,6 +18,7 @@ import {
   EXT_HEADER_VALUE,
   TOKEN_HEADER_NAME,
   type ClipPayload,
+  type ProfileClipPayload,
 } from "../lib/types";
 
 function createMemoryStorage(): StorageAreaLike & { store: Map<string, unknown> } {
@@ -359,5 +361,64 @@ describe("sendClip", () => {
         code: "server-error",
       });
     }
+  });
+});
+
+describe("sendProfileClip", () => {
+  it("posts profile payload to /v1/clip/profile with required headers", async () => {
+    const localStorage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    let seenUrl = "";
+    let seenHeaders: Record<string, string> = {};
+    const deps: BridgeDeps = {
+      localStorage,
+      sessionStorage,
+      permissions: null,
+      fetchImpl: vi.fn(async (input, init) => {
+        seenUrl = String(input);
+        seenHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            profileId: "prof-1",
+            label: "LinkedIn · Jane Doe",
+            platform: "linkedin",
+            sectionKey: "details/skills",
+            pageCount: 2,
+            updated: true,
+            truncations: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    };
+    await setCachedPort(47822, deps);
+
+    const payload: ProfileClipPayload = {
+      url: "https://www.linkedin.com/in/jane-doe/details/skills/",
+      canonicalUrl: null,
+      pageTitle: "Skills | Jane Doe | LinkedIn",
+      platform: "linkedin",
+      sectionKey: "details/skills",
+      profileName: "Jane Doe",
+      selectedText: null,
+      text: "Rust\nTypeScript\nCompTIA Security+\nPostgreSQL\nDocker",
+      truncations: [],
+      focusWindow: true,
+    };
+
+    const res = await sendProfileClip(payload, { deps });
+    expect(seenUrl).toBe("http://127.0.0.1:47822/v1/clip/profile");
+    expect(seenHeaders[EXT_HEADER_NAME]).toBe(EXT_HEADER_VALUE);
+    expect(res).toEqual({
+      ok: true,
+      profileId: "prof-1",
+      label: "LinkedIn · Jane Doe",
+      platform: "linkedin",
+      sectionKey: "details/skills",
+      pageCount: 2,
+      updated: true,
+      truncations: [],
+    });
   });
 });

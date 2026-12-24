@@ -3,4 +3,4 @@
 /**
  * What kind of item a composer `@` mention or `"` quote points to.
  */
-export type HomeMentionKind = "master" | "section" | "entry" | "bullet" | "skill" | "application" | "story";
+export type HomeMentionKind = "master" | "section" | "entry" | "bullet" | "skill" | "application" | "story" | "profile";

@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use resume_core::bank::{Bank, BankBullet, BankEntry, BankGroup, BankSection, Fact};
 use resume_core::story::Story;
+use resume_store::LogoSource;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::format::{FORMAT_VERSION, Manifest, to_canonical_json};
+use crate::format::{FORMAT_VERSION, LogoIndex, LogoMeta, Manifest, to_canonical_json};
 use crate::{RepoSnapshot, SyncError};
 
 /// A file whose concurrent local and remote edits could not be merged automatically.
@@ -62,8 +63,13 @@ pub fn three_way_merge(
     let mut merged = RepoSnapshot::new();
     let mut conflicts = Vec::new();
     let mut auto_merged_paths = Vec::new();
+    let mut saw_logos = false;
 
     for path in all_paths {
+        if path.starts_with("logos/") {
+            saw_logos = true;
+            continue;
+        }
         let b = base.get(&path);
         let l = local.get(&path);
         let r = remote.get(&path);
@@ -128,6 +134,10 @@ pub fn three_way_merge(
                 }
             }
         }
+    }
+
+    if saw_logos {
+        merge_logos_bundle(base, local, remote, &mut merged, &mut auto_merged_paths)?;
     }
 
     Ok(MergeResult {
@@ -246,6 +256,9 @@ fn merge_divergent_file(
     }
     if path.starts_with("applications/") && path.ends_with(".json") {
         return merge_application_file(base, local, remote);
+    }
+    if path.starts_with("postings/") && path.ends_with(".json") {
+        return merge_posting_file(base, local, remote);
     }
     if path.starts_with("stories/") && path.ends_with(".json") {
         return merge_story_file(base, local, remote);
@@ -843,6 +856,13 @@ fn merge_round_object(base: Option<&Value>, local: &Value, remote: &Value) -> Va
             }
             continue;
         }
+        if k == "preps" {
+            let merged = merge_by_key_lww(lv, rv, "key", "at");
+            if !merged.is_empty() {
+                out.insert(k, Value::Array(merged));
+            }
+            continue;
+        }
         let val = match (bv, lv, rv) {
             (_, Some(l), Some(r)) if l == r => Some(l.clone()),
             (Some(b), Some(l), Some(r)) if l == b => Some(r.clone()),
@@ -860,10 +880,19 @@ fn merge_round_object(base: Option<&Value>, local: &Value, remote: &Value) -> Va
 }
 
 fn merge_by_id_lww(lv: Option<&Value>, rv: Option<&Value>, sort_key: &str) -> Vec<Value> {
+    merge_by_key_lww(lv, rv, "id", sort_key)
+}
+
+fn merge_by_key_lww(
+    lv: Option<&Value>,
+    rv: Option<&Value>,
+    id_field: &str,
+    sort_key: &str,
+) -> Vec<Value> {
     let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
     for arr in [lv, rv].into_iter().flatten().filter_map(Value::as_array) {
         for item in arr {
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if let Some(id) = item.get(id_field).and_then(Value::as_str) {
                 match by_id.get(id) {
                     Some(prev) => {
                         let pt = prev.get(sort_key).and_then(Value::as_str).unwrap_or("");
@@ -883,15 +912,284 @@ fn merge_by_id_lww(lv: Option<&Value>, rv: Option<&Value>, sort_key: &str) -> Ve
     vals.sort_by(|a, b| {
         let ka = (
             a.get(sort_key).and_then(Value::as_str).unwrap_or(""),
-            a.get("id").and_then(Value::as_str).unwrap_or(""),
+            a.get(id_field).and_then(Value::as_str).unwrap_or(""),
         );
         let kb = (
             b.get(sort_key).and_then(Value::as_str).unwrap_or(""),
+            b.get(id_field).and_then(Value::as_str).unwrap_or(""),
+        );
+        ka.cmp(&kb)
+    });
+    vals
+}
+
+// --- Structural Posting bundle merge (requirements union + LWW scalar overrides) ---
+
+fn merge_posting_file(
+    base: Option<&[u8]>,
+    local: &[u8],
+    remote: &[u8],
+) -> Result<FileMerge, SyncError> {
+    let b: Option<Value> = base.map(serde_json::from_slice).transpose()?;
+    let l: Value = serde_json::from_slice(local)?;
+    let r: Value = serde_json::from_slice(remote)?;
+    let (Some(lo), Some(ro)) = (l.as_object(), r.as_object()) else {
+        return Ok(FileMerge::Conflict {
+            summary: "posting JSON is not an object".into(),
+            supports_keep_both: false,
+        });
+    };
+    let bo = b.as_ref().and_then(Value::as_object);
+    let local_ts = lo.get("updated_at").and_then(Value::as_str).unwrap_or("");
+    let remote_ts = ro.get("updated_at").and_then(Value::as_str).unwrap_or("");
+    let prefer_remote = remote_ts > local_ts;
+
+    let mut out = Map::new();
+    let mut keys = BTreeSet::new();
+    keys.extend(lo.keys().cloned());
+    keys.extend(ro.keys().cloned());
+
+    for key in keys {
+        let bv = bo.and_then(|m| m.get(&key));
+        let lv = lo.get(&key);
+        let rv = ro.get(&key);
+        if key == "requirements" {
+            let merged = merge_requirements_array(lv, rv);
+            if !merged.is_empty() {
+                out.insert(key, Value::Array(merged));
+            }
+            continue;
+        }
+        let val = match (bv, lv, rv) {
+            (_, Some(l), Some(r)) if l == r => Some(l.clone()),
+            (Some(b), Some(l), Some(r)) if l == b => Some(r.clone()),
+            (Some(b), Some(l), Some(r)) if r == b => Some(l.clone()),
+            (Some(b), None, Some(r)) if r == b => None,
+            (Some(b), Some(l), None) if l == b => None,
+            (_, Some(l), None) => Some(l.clone()),
+            (_, None, Some(r)) => Some(r.clone()),
+            (_, Some(l), Some(r)) => Some(if prefer_remote { r.clone() } else { l.clone() }),
+            _ => None,
+        };
+        if let Some(v) = val {
+            out.insert(key, v);
+        }
+    }
+
+    Ok(FileMerge::Merged(to_canonical_json(&Value::Object(out))?))
+}
+
+fn merge_requirements_array(lv: Option<&Value>, rv: Option<&Value>) -> Vec<Value> {
+    let mut by_km: BTreeMap<(String, String), Value> = BTreeMap::new();
+    for arr in [lv, rv].into_iter().flatten().filter_map(Value::as_array) {
+        for item in arr {
+            let key = item
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let model = item
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if key.is_empty() || model.is_empty() {
+                continue;
+            }
+            match by_km.get(&(key.clone(), model.clone())) {
+                Some(prev) => {
+                    let pt = prev.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                    let nt = item.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                    if nt >= pt {
+                        by_km.insert((key, model), item.clone());
+                    }
+                }
+                None => {
+                    by_km.insert((key, model), item.clone());
+                }
+            }
+        }
+    }
+    let mut vals: Vec<Value> = by_km.into_values().collect();
+    vals.sort_by(|a, b| {
+        let ka = (
+            a.get("key").and_then(Value::as_str).unwrap_or(""),
+            a.get("model").and_then(Value::as_str).unwrap_or(""),
+            a.get("id").and_then(Value::as_str).unwrap_or(""),
+        );
+        let kb = (
+            b.get("key").and_then(Value::as_str).unwrap_or(""),
+            b.get("model").and_then(Value::as_str).unwrap_or(""),
             b.get("id").and_then(Value::as_str).unwrap_or(""),
         );
         ka.cmp(&kb)
     });
     vals
+}
+
+// --- Cohesive logos/ three-way merge (`logos/index.json` + binary `logos/<key>.<ext>`) ---
+
+#[derive(Clone, PartialEq, Eq)]
+struct LogoSideEntry {
+    meta: LogoMeta,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct LogoSide {
+    logos: BTreeMap<String, LogoSideEntry>,
+    removed: BTreeMap<String, String>,
+}
+
+fn read_logo_side(snap: &RepoSnapshot) -> Result<LogoSide, SyncError> {
+    let Some(index_bytes) = snap.get("logos/index.json") else {
+        return Ok(LogoSide::default());
+    };
+    let index: LogoIndex = serde_json::from_slice(index_bytes)?;
+    let mut logos = BTreeMap::new();
+    for (key, meta) in index.logos {
+        if let Some(bytes) = snap.get(&format!("logos/{}", meta.file)) {
+            logos.insert(
+                key,
+                LogoSideEntry {
+                    meta,
+                    bytes: bytes.clone(),
+                },
+            );
+        }
+    }
+    Ok(LogoSide {
+        logos,
+        removed: index.removed,
+    })
+}
+
+fn merge_logos_bundle(
+    base: &RepoSnapshot,
+    local: &RepoSnapshot,
+    remote: &RepoSnapshot,
+    merged: &mut RepoSnapshot,
+    auto_merged_paths: &mut Vec<String>,
+) -> Result<(), SyncError> {
+    let LogoSide {
+        logos: b_logos,
+        removed: b_removed,
+    } = read_logo_side(base)?;
+    let LogoSide {
+        logos: l_logos,
+        removed: l_removed,
+    } = read_logo_side(local)?;
+    let LogoSide {
+        logos: r_logos,
+        removed: r_removed,
+    } = read_logo_side(remote)?;
+
+    let mut all_keys = BTreeSet::new();
+    all_keys.extend(b_logos.keys().cloned());
+    all_keys.extend(l_logos.keys().cloned());
+    all_keys.extend(r_logos.keys().cloned());
+
+    let mut out_index = LogoIndex::default();
+    let mut diverged = false;
+
+    for key in all_keys {
+        let b = b_logos.get(&key);
+        let l = l_logos.get(&key);
+        let r = r_logos.get(&key);
+
+        let chosen = match (b, l, r) {
+            (_, Some(lv), Some(rv)) if lv == rv => Some(lv.clone()),
+            (Some(bv), Some(lv), Some(rv)) if lv == bv => Some(rv.clone()),
+            (Some(bv), Some(lv), Some(rv)) if rv == bv => Some(lv.clone()),
+            (None, Some(lv), None) => Some(lv.clone()),
+            (None, None, Some(rv)) => Some(rv.clone()),
+            (Some(bv), None, Some(rv)) if rv == bv => None,
+            (Some(bv), Some(lv), None) if lv == bv => None,
+            (Some(_), Some(lv), None) => {
+                diverged = true;
+                Some(lv.clone())
+            }
+            (Some(_), None, Some(rv)) => {
+                diverged = true;
+                Some(rv.clone())
+            }
+            (_, Some(lv), Some(rv)) => {
+                diverged = true;
+                Some(pick_logo_winner(lv, rv))
+            }
+            (_, None, None) => None,
+        };
+
+        if let Some(entry) = chosen {
+            let path = format!("logos/{}", entry.meta.file);
+            merged.insert(path, entry.bytes);
+            out_index.logos.insert(key, entry.meta);
+        }
+    }
+
+    let mut all_removed = BTreeSet::new();
+    all_removed.extend(b_removed.keys().cloned());
+    all_removed.extend(l_removed.keys().cloned());
+    all_removed.extend(r_removed.keys().cloned());
+
+    for key in all_removed {
+        let b = b_removed.get(&key);
+        let l = l_removed.get(&key);
+        let r = r_removed.get(&key);
+        let chosen = match (b, l, r) {
+            (_, Some(lv), Some(rv)) if lv == rv => Some(lv.clone()),
+            (Some(bv), Some(lv), Some(rv)) if lv == bv => Some(rv.clone()),
+            (Some(bv), Some(lv), Some(rv)) if rv == bv => Some(lv.clone()),
+            (None, Some(lv), None) => Some(lv.clone()),
+            (None, None, Some(rv)) => Some(rv.clone()),
+            (Some(bv), None, Some(rv)) if rv == bv => None,
+            (Some(bv), Some(lv), None) if lv == bv => None,
+            (_, Some(lv), None) => Some(lv.clone()),
+            (_, None, Some(rv)) => Some(rv.clone()),
+            (_, Some(lv), Some(rv)) => {
+                diverged = true;
+                Some(if rv > lv { rv.clone() } else { lv.clone() })
+            }
+            (_, None, None) => None,
+        };
+
+        if let Some(tried_at) = chosen {
+            // If one side explicitly set/re-uploaded a logo (or updated it more recently than the removal),
+            // keep the logo and drop the tombstone; otherwise honor the removal over a stale fetched logo.
+            if let Some(existing) = out_index.logos.get(&key) {
+                if existing.source == LogoSource::Yours || existing.updated_at.as_str() > tried_at.as_str() {
+                    continue;
+                }
+                let file = existing.file.clone();
+                out_index.logos.remove(&key);
+                merged.remove(&format!("logos/{file}"));
+            }
+            out_index.removed.insert(key, tried_at);
+        }
+    }
+
+    merged.insert(
+        "logos/index.json".to_owned(),
+        to_canonical_json(&out_index)?,
+    );
+    if diverged {
+        auto_merged_paths.push("logos/index.json".to_owned());
+    }
+    Ok(())
+}
+
+fn pick_logo_winner(local: &LogoSideEntry, remote: &LogoSideEntry) -> LogoSideEntry {
+    match (local.meta.source == LogoSource::Yours, remote.meta.source == LogoSource::Yours) {
+        (true, false) => local.clone(),
+        (false, true) => remote.clone(),
+        _ => {
+            if remote.meta.updated_at > local.meta.updated_at {
+                remote.clone()
+            } else {
+                local.clone()
+            }
+        }
+    }
 }
 
 // --- Structural Story merge ---

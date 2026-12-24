@@ -5,6 +5,10 @@ A lightweight, cross-browser Manifest V3 extension built with [WXT](https://wxt.
 - **Send to gliide** (`Enter` or `Alt+Shift+G`): captures the current job posting (selection, `JobPosting` JSON-LD, or split-pane posting container + canonical URL and metadata) and posts it to the local gliide bridge on `http://127.0.0.1:47821–47825`.
 - **Copy text** (`C`, or automatic fallback when gliide is closed): copies clean, normalized plain text ready to paste anywhere.
 
+Expand the preview to review or edit the full text. Generic pages open as editable **Raw page text**.
+On unreadable pages, paste the job description. The editor uses **⌘ Enter** or **Ctrl Enter** for
+the primary action and keeps Enter for new lines. Jobs need 80 characters to send.
+
 ## Privacy & Permissions
 
 - **Zero hosted backend:** communicates only with `http://127.0.0.1` on your machine.
@@ -20,11 +24,15 @@ cd extension
 pnpm install
 ```
 
+The popup and settings use Svelte components from `app/src/lib/ui` and bundled fonts and tokens
+from `design/`. Both directories are included in the Firefox source archive. Only the extension
+dependencies need to be installed.
+
 ## Development & Verification
 
 ```bash
 pnpm test            # Run Vitest unit tests
-pnpm typecheck       # Run TypeScript check (tsc --noEmit)
+pnpm typecheck       # Check TypeScript and Svelte components
 pnpm dev             # Launch WXT dev server for Chrome / Helium
 pnpm dev:firefox     # Launch WXT dev server for Firefox
 ```

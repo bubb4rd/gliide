@@ -254,6 +254,13 @@ describe("extractJobFromPage", () => {
     expect(gh.payload.mainText).not.toContain("Greenhouse Header");
   });
 
+  it("flags generic page text for review when there is no job-specific container", () => {
+    setPage("https://careers.example.com/jobs", `<main><h1>Careers</h1><p>${"Open jobs ".repeat(24)}</p></main>`);
+    const { preview } = extractJobFromPage();
+    expect(preview.sourceKind).toBe("raw");
+    expect(preview.copyText).toContain("Open jobs");
+  });
+
   it("caps mainHtml at 512 KB and mainText at 128 KB", () => {
     const hugeParagraph = "Software engineering responsibilities and qualifications. ".repeat(
       12000,
@@ -281,5 +288,96 @@ describe("extractJobFromPage", () => {
     expect(encoder.encode(capture.payload.mainText!).byteLength).toBeLessThanOrEqual(
       MAX_TEXT_BYTES,
     );
+  });
+
+  it("detects LinkedIn profiles, deduplicates visually-hidden pairs, preserves standalone aria-hidden text, and reports truncations", () => {
+    setPage(
+      "https://www.linkedin.com/in/jane-doe/",
+      `
+      <head><title>Jane Doe | LinkedIn</title></head>
+      <body>
+        <main>
+          <section>
+            <h1>Jane Doe</h1>
+            <div>
+              <span aria-hidden="true">Software Engineer · Rust &amp; Security</span>
+              <span class="visually-hidden">Software Engineer · Rust &amp; Security</span>
+            </div>
+          </section>
+          <section>
+            <h2>About</h2>
+            <p><span aria-hidden="true">Building local-first developer tools in Rust and TypeScript.</span></p>
+            <button>…see more</button>
+          </section>
+          <section>
+            <h2>Skills</h2>
+            <ul><li>Rust</li><li>TypeScript</li></ul>
+            <a href="/in/jane-doe/details/skills/">Show all 24 skills →</a>
+          </section>
+        </main>
+        <aside><h2>People also viewed</h2><p>Random Recruiter</p></aside>
+      </body>
+      `,
+    );
+
+    const capture = extractJobFromPage();
+    expect(capture.suggestedTarget).toBe("profile");
+    expect(capture.profilePayload.platform).toBe("linkedin");
+    expect(capture.profilePayload.sectionKey).toBe("main");
+    expect(capture.profilePreview.label).toBe("LinkedIn · Jane Doe");
+    // Classic aria-hidden + visually-hidden pair appears only once.
+    const matches = capture.profilePreview.copyText.match(/Software Engineer · Rust & Security/g) ?? [];
+    expect(matches).toHaveLength(1);
+    // Standalone aria-hidden text is preserved rather than dropped.
+    expect(capture.profilePreview.copyText).toContain("Building local-first developer tools");
+    // Right-rail aside is excluded.
+    expect(capture.profilePreview.copyText).not.toContain("People also viewed");
+    // Truncations are captured cleanly.
+    expect(capture.profilePreview.truncations).toEqual([
+      "Show all 24 skills (open /details/skills/ to send all)",
+      "1 description collapsed behind ‘see more’",
+    ]);
+  });
+
+  it("extracts LinkedIn /details/skills/ sub-pages and detects GitHub profiles", () => {
+    setPage(
+      "https://www.linkedin.com/in/jane-doe/details/skills/",
+      `
+      <head><title>Skills | Jane Doe | LinkedIn</title></head>
+      <body>
+        <main>
+          <h2>Skills</h2>
+          <ul><li>Rust</li><li>TypeScript</li><li>CompTIA Security+</li><li>Docker</li></ul>
+          <a href="/in/jane-doe/details/skills/">Show all 24 skills</a>
+        </main>
+      </body>
+      `,
+    );
+
+    const skills = extractJobFromPage();
+    expect(skills.suggestedTarget).toBe("profile");
+    expect(skills.profilePayload.sectionKey).toBe("details/skills");
+    expect(skills.profilePayload.profileName).toBe("Jane Doe");
+    // Self-link on the skills detail page is not reported as a missing truncation.
+    expect(skills.profilePreview.truncations).toEqual([]);
+
+    setPage(
+      "https://github.com/janedoe",
+      `
+      <head><title>janedoe (Jane Doe) · GitHub</title></head>
+      <body>
+        <main>
+          <span class="p-name">Jane Doe</span>
+          <span class="p-nickname">janedoe</span>
+          <p>Systems developer building Rust CLI tools, SQLite engines, and Svelte apps.</p>
+        </main>
+      </body>
+      `,
+    );
+
+    const gh = extractJobFromPage();
+    expect(gh.suggestedTarget).toBe("profile");
+    expect(gh.profilePayload.platform).toBe("github");
+    expect(gh.profilePreview.label).toBe("GitHub · Jane Doe");
   });
 });

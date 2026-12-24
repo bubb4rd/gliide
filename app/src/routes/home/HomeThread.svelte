@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import { goto } from "$app/navigation";
+  import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import CheckCheck from "@lucide/svelte/icons/check-check";
   import MessageCircleQuestion from "@lucide/svelte/icons/message-circle-question";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
@@ -14,7 +15,7 @@
   import { modelName } from "$lib/models";
   import { app } from "$lib/stores/app.svelte";
   import { home } from "$lib/stores/home.svelte";
-  import { ActionCard, Button, CompanyMark, Icon, Thinking } from "$lib/ui";
+  import { ActionCard, Button, CompanyMark, Icon, Thinking, toast } from "$lib/ui";
   import HomeComposer from "./HomeComposer.svelte";
 
   interface Props {
@@ -67,13 +68,29 @@
     const all = [...scroller.querySelectorAll<HTMLElement>("[data-card]")];
     all[all.length - 1]?.focus();
   }
+
+  async function copySuggestion(text: string) {
+    try {
+      await writeText(text);
+      toast("Copied to clipboard");
+    } catch {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("Copied to clipboard");
+      } catch {
+        toast("Couldn’t copy to clipboard", { tone: "danger" });
+      }
+    }
+  }
 </script>
 
 <div class="thread">
   <div class="scroll" bind:this={scroller}>
     <div class="turns">
       {#each turns as turn (turn.id)}
-        {@const pendingIds = turn.cards.filter((c) => c.state === "pending").map((c) => c.id)}
+        {@const pendingCards = turn.cards.filter((c) => c.state === "pending")}
+        {@const pendingIds = pendingCards.map((c) => c.id)}
+        {@const allProfilePending = pendingCards.length > 0 && pendingCards.every((c) => c.domain === "profile")}
         <article class="turn-pair">
           <div class="user-row">
             <div class="user-bubble">
@@ -109,6 +126,7 @@
                     onreject={() => home.reject(turn.id, [card.id])}
                     ontweak={(patch: HomeActionPatch) => home.tweak(turn.id, card.id, patch)}
                     onundo={() => home.undo(turn.id, [card.id])}
+                    oncopy={copySuggestion}
                     onopen={(route) => void goto(route)}
                     onmove={moveCard}
                     onescape={() => composer?.focus()}
@@ -125,7 +143,7 @@
                     disabled={home.acting || home.sending}
                     onclick={() => home.accept(turn.id, pendingIds)}
                   >
-                    Accept all ({pendingIds.length})
+                    {allProfilePending ? `Mark all done (${pendingIds.length})` : `Accept all (${pendingIds.length})`}
                   </Button>
                   <Button
                     size="sm"
@@ -134,7 +152,7 @@
                     disabled={home.acting || home.sending}
                     onclick={() => home.reject(turn.id, pendingIds)}
                   >
-                    Reject all
+                    {allProfilePending ? "Dismiss all" : "Reject all"}
                   </Button>
                 </div>
               {/if}

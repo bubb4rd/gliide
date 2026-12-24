@@ -81,7 +81,7 @@ jobs:
 
       - name: Type-check extension
         working-directory: extension
-        run: pnpm exec tsc --noEmit
+        run: pnpm typecheck
 
       - name: Extension unit tests
         working-directory: extension

@@ -47,4 +47,8 @@ route: string | null,
 /**
  * Optional status note after accepting (e.g. exported PDF filename).
  */
-resultNote: string | null, };
+resultNote: string | null, 
+/**
+ * Optional ready-to-paste text for external profile/bio suggestions (`domain == "profile"`).
+ */
+copyText: string | null, };

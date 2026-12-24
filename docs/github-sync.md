@@ -74,11 +74,14 @@ gliide-data/
   stories/
     <story-id>.json                  # Interview stories (human-editable)
   applications/
-    <app-id>.json                    # Application + status_changes + rounds + debriefs + cover + sent resume
+    <app-id>.json                    # Application + status_changes + rounds + preps + debriefs + cover + sent resume
   postings/
-    <posting-id>.json                # Only postings linked to an application or saved draft
+    <posting-id>.json                # Only postings linked to an application or saved draft (plus extracted requirements)
   analyses/
     <analysis-id>.json               # Analysis + draft_events (only for open/referenced postings)
+  logos/
+    index.json                       # Synced company logo metadata + removed-logo tombstones
+    <company-key>.png                # User-uploaded and referenced company logos (128px PNG or SVG)
   practice/
     <practice-id>.json               # Practiced answers & feedback (plus live_runs / live_turns per round)
   revisions/
@@ -102,14 +105,16 @@ Every table in `crates/resume-store` is explicitly classified so nothing is sync
 | `rounds` | Yes | inside `applications/<id>.json` | Keyed by `round.id` + `updated_at` |
 | `debriefs` | Yes | inside `applications/<id>.json` | Keyed by `round_id` + `at` |
 | `covers` | Yes | inside `applications/<id>.json` | Keyed by `analysis_id` + `updated_at` |
-| `postings` | Selective | `postings/<id>.json` | Only postings referenced by an application or active draft (excludes transient feed lookups) |
-| `analyses` + `draft_events` | Selective | `analyses/<id>.json` | Bundled per analysis; `draft_events` merged by `seq` / event `id` |
+| `postings` | Selective | `postings/<id>.json` | Only postings referenced by an application or active draft (excludes transient feed lookups); bundles extracted `requirements` so synced jobs never re-run Extract/Suggest on another device |
+| `requirements` | Selective | inside `postings/<id>.json` | Bundled per synced posting; reused across models/devices by `extract_key` |
+| `preps` | Yes | inside `applications/<id>.json` | Bundled per interview round so synced rounds keep their prep questions and match synced `practice` / `live_runs` |
+| `analyses` + `draft_events` | Selective | `analyses/<id>.json` | Bundled per analysis; `draft_events` merged by `seq` / event `id`; reused on open across models/devices unless explicitly re-run |
+| `companies`, `logo_lookups` | Selective | `logos/index.json` + `logos/<key>.<ext>` | All user-uploaded (`yours`) logos, fetched logos referenced by synced postings/applications (already resized to 128px PNG or SVG), and `removed` tombstones; unreferenced local feed logos stay local. Missing logos also backfill automatically in the background after sync |
 | `practice` + `live_runs` + `live_turns` | Yes | `practice/<id>.json` (or per-round) | Preserves interview practice history and story tellings |
 | `dig_answers` | Yes | `digs/<id>.json` | Grounding source for stories with `source.from`; small and immutable |
 | `settings` | Allowlist only | `settings.json` | **Synced:** `suggestions_from`, `routes` (role -> agent/model preferences), `theme`, `backdrop`, feed filter rules & watchlist boards. **Never synced:** agent binary paths, `export_dir`, `onboarded`, `whats_new_seen`, Apify API token, `notifications` OS permissions, `check_updates` |
-| `requirements`, `preps`, `digs` | No (cache) | — | Regenerable LLM caches; optional toggle later if users want to avoid re-running models across devices |
+| `digs` | No (cache) | — | Regenerable Dig question cache |
 | `feed` | No | — | Polled every 3h; high churn, low value in Git |
-| `companies`, `logo_lookups` | No | — | Binary PNG/WebP blobs (up to 512 KB each); re-fetched locally; user-uploaded logos can be opt-in later |
 | `places` | No | — | Nominatim geocoding cache |
 | `notified` | No | — | Device-local banner state |
 | `usage`, `bench_runs`, `change_outcomes` | No (v1) | — | Machine-specific latency & telemetry; could later sync as append-only per-device logs if desired |

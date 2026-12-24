@@ -176,6 +176,7 @@
       app.refreshLibrary(),
       app.refreshJobs(),
       app.refreshApplications(),
+      app.refreshLogos(),
       feed.refresh(),
     ]);
   }

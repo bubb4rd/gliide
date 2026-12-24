@@ -20,8 +20,8 @@ pub use engine::{
     pull_restore, pull_restore_selected, push_backup, sync_now,
 };
 pub use format::{
-    BackupManifest, FORMAT_VERSION, ImportMode, ImportReport, ImportSelection, Manifest,
-    ParsedSnapshot, PortableSettings, content_hash, export, import, import_selected,
+    BackupManifest, FORMAT_VERSION, ImportMode, ImportReport, ImportSelection, LogoIndex, LogoMeta,
+    Manifest, ParsedSnapshot, PortableSettings, content_hash, export, import, import_selected,
     to_canonical_json, validate_snapshot,
 };
 pub use github::{

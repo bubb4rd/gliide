@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use resume_core::bank::BANK_SCHEMA;
 use resume_core::salary::Salary;
 use resume_core::story::Story;
-use resume_core::{Bank, Master, Posting, Resume, resolve};
-use resume_store::{Rev, Store};
+use resume_core::{Bank, Master, Posting, Requirements, Resume, resolve};
+use resume_store::{LogoSource, Rev, Store, company_key};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -19,6 +19,9 @@ use crate::{RepoSnapshot, SyncError};
 
 /// Current repository snapshot format version (`gliide.json`).
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Largest company logo synced to GitHub (matches `MAX_SVG` / `MAX_LOGO_BYTES`).
+const MAX_SYNCED_LOGO_BYTES: usize = 512 * 1024;
 
 const REPO_README: &str = r#"# gliide data
 
@@ -31,9 +34,10 @@ This private repository stores your synced [gliide](https://github.com/bubb4rd/g
 - `bank.json` — Your experience bank (safe to edit by hand; validated on pull).
 - `masters/<id>.json` — Master resume selections referencing `bank.json` (safe to edit by hand).
 - `stories/<id>.json` — Interview stories (safe to edit by hand).
-- `applications/<id>.json` — Applications, status history, interview rounds, debriefs, and sent resume snapshots.
-- `postings/<id>.json` — Saved job postings referenced by applications or drafts.
+- `applications/<id>.json` — Applications, status history, interview rounds, preps, debriefs, and sent resume snapshots.
+- `postings/<id>.json` — Saved job postings (and their extracted requirements) referenced by applications or drafts.
 - `analyses/<id>.json` — Tailoring analyses, draft decision logs, and cover letters.
+- `logos/` — Referenced company logos (`logos/<key>.png` or `.svg`) and `logos/index.json` metadata.
 - `practice/<id>.json` — Standalone story practice tellings.
 - `digs/<id>.json` — Dig interview answers backing your stories.
 - `revisions/` — Immutable historical bank and master revisions referenced by analyses.
@@ -45,8 +49,8 @@ This private repository stores your synced [gliide](https://github.com/bubb4rd/g
 pub enum ImportMode {
     /// Insert or update all records from the snapshot, leaving unreferenced local records intact.
     Upsert,
-    /// Replace all synced tables with the snapshot while preserving local-only tables (`feed`, `companies`, `places`,
-    /// `notified`, `usage`, `bench_runs`, `change_outcomes`, `requirements`, `preps`, `digs`, chats) and machine-local
+    /// Replace all synced tables with the snapshot while preserving local-only tables (`feed`, unreferenced feed
+    /// logos, `places`, `notified`, `usage`, `bench_runs`, `change_outcomes`, `digs`, chats) and machine-local
     /// fields (`applications.resume_path`, `applications.cover_path`, local settings).
     Replace,
 }
@@ -110,11 +114,41 @@ pub struct ImportReport {
     pub applications: usize,
     pub rounds: usize,
     pub debriefs: usize,
+    pub preps: usize,
     pub postings: usize,
+    pub requirements: usize,
     pub analyses: usize,
     pub practice: usize,
     pub dig_answers: usize,
     pub historical_revisions: usize,
+    pub logos: usize,
+}
+
+/// Synced logo metadata stored at `logos/index.json` alongside raw image blobs (`logos/<key>.png` or `.svg`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoIndex {
+    /// Synced company logos keyed by company key (all user-set logos plus fetched logos for synced companies).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub logos: BTreeMap<String, LogoMeta>,
+    /// Companies whose fetched logo the user explicitly removed (`key -> removed_at`), so other devices never
+    /// re-fetch the wrong logo.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed: BTreeMap<String, String>,
+}
+
+/// Metadata for one synced logo file inside `logos/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoMeta {
+    pub file: String,
+    pub media_type: String,
+    pub source: LogoSource,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct SyncedLogo {
+    meta: LogoMeta,
+    bytes: Vec<u8>,
 }
 
 /// Repository manifest stored at `gliide.json`.
@@ -143,6 +177,17 @@ enum SalaryOverride {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RequirementsBundle {
+    id: String,
+    key: String,
+    model: String,
+    requirements: Requirements,
+    latency_ms: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PostingBundle {
     id: String,
     hash: String,
@@ -153,6 +198,8 @@ struct PostingBundle {
     your_url: Option<String>,
     created_at: String,
     updated_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requirements: Vec<RequirementsBundle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -265,6 +312,14 @@ struct LiveRunBundle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PrepBundle {
+    key: String,
+    prep: Value,
+    model: String,
+    at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct RoundBundle {
     id: String,
     kind: String,
@@ -280,6 +335,8 @@ struct RoundBundle {
     updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     debrief: Option<DebriefBundle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preps: Vec<PrepBundle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     live_runs: Vec<LiveRunBundle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -340,6 +397,9 @@ pub struct ParsedSnapshot {
     applications: BTreeMap<String, ApplicationBundle>,
     standalone_practice: BTreeMap<String, PracticeBundle>,
     dig_answers: BTreeMap<String, DigAnswersBundle>,
+    has_logo_index: bool,
+    logos: BTreeMap<String, SyncedLogo>,
+    removed_logos: BTreeMap<String, String>,
     pub settings: Option<PortableSettings>,
 }
 
@@ -471,9 +531,10 @@ pub fn export(store: &Store) -> Result<RepoSnapshot, SyncError> {
         );
     }
 
-    // 4. Applications (with status_changes, rounds, debriefs, live_runs/turns, round practice).
+    // 4. Applications (with status_changes, rounds, preps, debriefs, live_runs/turns, round practice).
     let mut referenced_postings: BTreeSet<String> = BTreeSet::new();
     let mut referenced_analyses: BTreeSet<String> = BTreeSet::new();
+    let mut referenced_companies: BTreeSet<String> = BTreeSet::new();
 
     for app in read_applications(conn)? {
         if let Some(pid) = &app.posting_id {
@@ -482,18 +543,35 @@ pub fn export(store: &Store) -> Result<RepoSnapshot, SyncError> {
         if let Some(aid) = &app.analysis_id {
             referenced_analyses.insert(aid.clone());
         }
+        let ck = company_key(&app.company);
+        if !ck.is_empty() {
+            referenced_companies.insert(ck);
+        }
         snap.insert(
             format!("applications/{}.json", app.id),
             to_canonical_json(&app)?,
         );
     }
 
-    // 5. Postings: export everything except untouched feed postings (unless referenced by an application).
+    // 5. Postings (with extracted requirements): export everything except untouched feed postings (unless referenced
+    // by an application).
     let unopened_feed = store.feed_unopened_postings()?;
     let mut synced_postings: BTreeSet<String> = BTreeSet::new();
     for posting in read_postings(conn)? {
         if unopened_feed.contains(&posting.id) && !referenced_postings.contains(&posting.id) {
             continue;
+        }
+        if let Some(company) = posting.posting.company.as_deref() {
+            let ck = company_key(company);
+            if !ck.is_empty() {
+                referenced_companies.insert(ck);
+            }
+        }
+        for req in &posting.requirements {
+            let ck = company_key(&req.requirements.company);
+            if !ck.is_empty() {
+                referenced_companies.insert(ck);
+            }
         }
         synced_postings.insert(posting.id.clone());
         snap.insert(
@@ -565,6 +643,43 @@ pub fn export(store: &Store) -> Result<RepoSnapshot, SyncError> {
         snap.insert("settings.json".to_owned(), to_canonical_json(&portable)?);
     }
 
+    // 11. Company logos: all user-set logos (`yours`) plus fetched logos referenced by synced postings/applications,
+    // plus `removed` tombstones so deleted bad logos stay suppressed across devices.
+    let mut logo_index = LogoIndex::default();
+    for (key, bytes, media_type, source, updated_at) in read_companies(conn)? {
+        let should_sync = source == LogoSource::Yours || referenced_companies.contains(&key);
+        if !should_sync
+            || !is_valid_company_key(&key)
+            || bytes.is_empty()
+            || bytes.len() > MAX_SYNCED_LOGO_BYTES
+        {
+            continue;
+        }
+        let Some(ext) = logo_extension(&media_type) else {
+            continue;
+        };
+        let file = format!("{key}.{ext}");
+        snap.insert(format!("logos/{file}"), bytes);
+        logo_index.logos.insert(
+            key,
+            LogoMeta {
+                file,
+                media_type,
+                source,
+                updated_at,
+            },
+        );
+    }
+    for (key, tried_at) in read_removed_logo_lookups(conn)? {
+        if is_valid_company_key(&key) && !logo_index.logos.contains_key(&key) {
+            logo_index.removed.insert(key, tried_at);
+        }
+    }
+    snap.insert(
+        "logos/index.json".to_owned(),
+        to_canonical_json(&logo_index)?,
+    );
+
     Ok(snap)
 }
 
@@ -601,10 +716,84 @@ pub fn validate_snapshot(snapshot: &RepoSnapshot) -> Result<ParsedSnapshot, Sync
     let mut applications = BTreeMap::new();
     let mut standalone_practice = BTreeMap::new();
     let mut dig_answers = BTreeMap::new();
+    let mut has_logo_index = false;
+    let mut logos = BTreeMap::new();
+    let mut removed_logos = BTreeMap::new();
     let mut settings = None;
 
+    if let Some(bytes) = snapshot.get("logos/index.json") {
+        has_logo_index = true;
+        let index: LogoIndex = parse_json("logos/index.json", bytes)?;
+        for (key, meta) in index.logos {
+            if !is_valid_company_key(&key) {
+                return Err(validation(
+                    "logos/index.json",
+                    format!("invalid company logo key `{key}`"),
+                ));
+            }
+            let Some(ext) = logo_extension(&meta.media_type) else {
+                return Err(validation(
+                    "logos/index.json",
+                    format!(
+                        "unsupported media type `{}` for logo `{key}`",
+                        meta.media_type
+                    ),
+                ));
+            };
+            let expected_file = format!("{key}.{ext}");
+            if meta.file != expected_file {
+                return Err(validation(
+                    "logos/index.json",
+                    format!(
+                        "logo `{key}` file `{}` must be `{expected_file}`",
+                        meta.file
+                    ),
+                ));
+            }
+            let blob_path = format!("logos/{}", meta.file);
+            let Some(blob) = snapshot.get(&blob_path) else {
+                return Err(validation(
+                    &blob_path,
+                    "logo file referenced by `logos/index.json` is missing",
+                ));
+            };
+            if blob.is_empty() {
+                return Err(validation(&blob_path, "logo file is empty"));
+            }
+            if blob.len() > MAX_SYNCED_LOGO_BYTES {
+                return Err(validation(
+                    &blob_path,
+                    format!(
+                        "logo file is {} bytes (max {MAX_SYNCED_LOGO_BYTES})",
+                        blob.len()
+                    ),
+                ));
+            }
+            logos.insert(
+                key,
+                SyncedLogo {
+                    meta,
+                    bytes: blob.clone(),
+                },
+            );
+        }
+        for (key, tried_at) in index.removed {
+            if !is_valid_company_key(&key) {
+                return Err(validation(
+                    "logos/index.json",
+                    format!("invalid removed logo key `{key}`"),
+                ));
+            }
+            removed_logos.insert(key, tried_at);
+        }
+    }
+
     for (path, bytes) in snapshot {
-        if path == "README.md" || path == "gliide.json" || path == "bank.json" {
+        if path == "README.md"
+            || path == "gliide.json"
+            || path == "bank.json"
+            || path.starts_with("logos/")
+        {
             continue;
         }
         if path == "settings.json" {
@@ -752,6 +941,9 @@ pub fn validate_snapshot(snapshot: &RepoSnapshot) -> Result<ParsedSnapshot, Sync
         applications,
         standalone_practice,
         dig_answers,
+        has_logo_index,
+        logos,
+        removed_logos,
         settings,
     })
 }
@@ -840,10 +1032,24 @@ pub fn import_selected(
     }
 
     if selection.applications {
-        // 5. Postings.
+        // 5. Postings (and their extracted requirements).
+        let mut referenced_companies: HashSet<String> = HashSet::new();
         for p in parsed.postings.values() {
             upsert_posting(&tx, p)?;
             report.postings += 1;
+            report.requirements += p.requirements.len();
+            if let Some(company) = p.posting.company.as_deref() {
+                let ck = company_key(company);
+                if !ck.is_empty() {
+                    referenced_companies.insert(ck);
+                }
+            }
+            for r in &p.requirements {
+                let ck = company_key(&r.requirements.company);
+                if !ck.is_empty() {
+                    referenced_companies.insert(ck);
+                }
+            }
         }
 
         // 6. Analyses + draft_events + covers (only when referenced bank_rev & master_rev exist in SQLite).
@@ -857,7 +1063,7 @@ pub fn import_selected(
             report.analyses += 1;
         }
 
-        // 7. Applications + status_changes + rounds + debriefs + live_runs/turns + round practice.
+        // 7. Applications + status_changes + rounds + preps + debriefs + live_runs/turns + round practice.
         for app in parsed.applications.values() {
             let local_paths = local_app_paths.get(&app.id);
             let mut app_to_save = app.clone();
@@ -867,6 +1073,10 @@ pub fn import_selected(
             {
                 app_to_save.analysis_id = None;
             }
+            let ck = company_key(&app_to_save.company);
+            if !ck.is_empty() {
+                referenced_companies.insert(ck);
+            }
             upsert_application(&tx, &app_to_save, local_paths)?;
             report.applications += 1;
             report.rounds += app_to_save.rounds.len();
@@ -874,7 +1084,22 @@ pub fn import_selected(
                 if r.debrief.is_some() {
                     report.debriefs += 1;
                 }
+                report.preps += r.preps.len();
                 report.practice += r.practice.len();
+            }
+        }
+
+        // 7b. Synced company logos and `removed` tombstones (preserving unrelated local feed logos).
+        if parsed.has_logo_index {
+            if mode == ImportMode::Replace {
+                prune_synced_logos(&tx, &referenced_companies, &parsed.logos, &parsed.removed_logos)?;
+            }
+            for (key, synced) in &parsed.logos {
+                upsert_synced_logo(&tx, key, synced, mode)?;
+                report.logos += 1;
+            }
+            for (key, tried_at) in &parsed.removed_logos {
+                apply_removed_logo(&tx, key, tried_at)?;
             }
         }
     }
@@ -939,6 +1164,27 @@ fn strip_dir_json<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
         return None;
     }
     rest.strip_suffix(".json")
+}
+
+pub(crate) fn is_valid_company_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 200
+        && !key.contains('/')
+        && !key.contains('\\')
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|c| (c.is_alphanumeric() && !c.is_uppercase()) || c == '_')
+}
+
+pub(crate) fn logo_extension(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "image/png" => Some("png"),
+        "image/svg+xml" => Some("svg"),
+        "image/webp" => Some("webp"),
+        "image/jpeg" => Some("jpg"),
+        _ => None,
+    }
 }
 
 fn validate_bank(path: &str, bank: &Bank) -> Result<(), SyncError> {
@@ -1251,12 +1497,50 @@ fn read_postings(conn: &Connection) -> Result<Vec<PostingBundle>, SyncError> {
                 Some(value) => Some(SalaryOverride::Set { value }),
             },
         };
+        let requirements = read_posting_requirements(conn, &id)?;
         out.push(PostingBundle {
             id,
             hash,
             posting,
             your_salary,
             your_url,
+            created_at,
+            updated_at,
+            requirements,
+        });
+    }
+    Ok(out)
+}
+
+fn read_posting_requirements(
+    conn: &Connection,
+    posting_id: &str,
+) -> Result<Vec<RequirementsBundle>, SyncError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, key, model, json, latency_ms, created_at, updated_at
+         FROM requirements WHERE posting_id = ?1 ORDER BY key, model, id",
+    )?;
+    let rows = stmt.query_map(params![posting_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, key, model, raw, latency_ms, created_at, updated_at) = row?;
+        let requirements: Requirements = serde_json::from_str(&raw)?;
+        out.push(RequirementsBundle {
+            id,
+            key,
+            model,
+            requirements,
+            latency_ms,
             created_at,
             updated_at,
         });
@@ -1511,6 +1795,7 @@ fn read_rounds(conn: &Connection, application_id: &str) -> Result<Vec<RoundBundl
         let (id, kind, starts_at, minutes, with_whom, place, notes, state, created_at, updated_at) =
             row?;
         let debrief = read_debrief(conn, &id)?;
+        let preps = read_round_preps(conn, &id)?;
         let live_runs = read_live_runs(conn, &id)?;
         let practice = read_round_practice(conn, &id)?;
         out.push(RoundBundle {
@@ -1525,8 +1810,34 @@ fn read_rounds(conn: &Connection, application_id: &str) -> Result<Vec<RoundBundl
             created_at,
             updated_at,
             debrief,
+            preps,
             live_runs,
             practice,
+        });
+    }
+    Ok(out)
+}
+
+fn read_round_preps(conn: &Connection, round_id: &str) -> Result<Vec<PrepBundle>, SyncError> {
+    let mut stmt = conn.prepare(
+        "SELECT key, json, model, at FROM preps WHERE round_id = ?1 ORDER BY key",
+    )?;
+    let rows = stmt.query_map(params![round_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, raw, model, at) = row?;
+        out.push(PrepBundle {
+            key,
+            prep: serde_json::from_str(&raw)?,
+            model,
+            at,
         });
     }
     Ok(out)
@@ -1709,6 +2020,38 @@ fn read_dig_answers(conn: &Connection) -> Result<Vec<DigAnswersBundle>, SyncErro
         });
     }
     Ok(out)
+}
+
+type CompanyRow = (String, Vec<u8>, String, LogoSource, String);
+
+fn read_companies(conn: &Connection) -> Result<Vec<CompanyRow>, SyncError> {
+    let mut stmt = conn.prepare(
+        "SELECT key, logo, logo_type, source, updated_at FROM companies ORDER BY key",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, bytes, media_type, source_raw, updated_at) = row?;
+        let source: LogoSource = serde_json::from_value(Value::String(source_raw))?;
+        out.push((key, bytes, media_type, source, updated_at));
+    }
+    Ok(out)
+}
+
+fn read_removed_logo_lookups(conn: &Connection) -> Result<Vec<(String, String)>, SyncError> {
+    let mut stmt = conn.prepare(
+        "SELECT key, tried_at FROM logo_lookups WHERE found = 'removed' ORDER BY key",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 // --- SQLite write helpers (import) ---
@@ -1933,6 +2276,27 @@ fn upsert_posting(conn: &Connection, p: &PostingBundle) -> Result<(), SyncError>
             p.updated_at
         ],
     )?;
+    for r in &p.requirements {
+        let req_json = serde_json::to_string(&r.requirements)?;
+        conn.execute(
+            "DELETE FROM requirements WHERE (key = ?1 AND model = ?2) OR id = ?3",
+            params![r.key, r.model, r.id],
+        )?;
+        conn.execute(
+            "INSERT INTO requirements (id, posting_id, key, model, json, latency_ms, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                r.id,
+                p.id,
+                r.key,
+                r.model,
+                req_json,
+                r.latency_ms,
+                r.created_at,
+                r.updated_at
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -2116,6 +2480,19 @@ fn upsert_application(
             )?;
         }
 
+        for prep in &r.preps {
+            let json = serde_json::to_string(&prep.prep)?;
+            conn.execute(
+                "INSERT INTO preps (key, round_id, json, model, at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(key) DO UPDATE SET
+                   round_id = excluded.round_id,
+                   json = excluded.json,
+                   model = excluded.model,
+                   at = excluded.at",
+                params![prep.key, r.id, json, prep.model, prep.at],
+            )?;
+        }
+
         for run in &r.live_runs {
             conn.execute(
                 "INSERT INTO live_runs (id, round_id, started_at, ended_at, active_ms, questions)
@@ -2195,6 +2572,117 @@ fn upsert_practice(conn: &Connection, p: &PracticeBundle) -> Result<(), SyncErro
             p.spoken_words,
             p.at,
         ],
+    )?;
+    Ok(())
+}
+
+/// Removes local synced-scope logos absent from the incoming snapshot during `ImportMode::Replace`, while leaving
+/// local-only fetched feed logos untouched.
+fn prune_synced_logos(
+    conn: &Connection,
+    referenced_companies: &HashSet<String>,
+    incoming: &BTreeMap<String, SyncedLogo>,
+    removed: &BTreeMap<String, String>,
+) -> Result<(), SyncError> {
+    let existing: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT key, source FROM companies")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (key, source) in existing {
+        let in_synced_scope = source == "yours" || referenced_companies.contains(&key);
+        if in_synced_scope && !incoming.contains_key(&key) {
+            conn.execute("DELETE FROM companies WHERE key = ?1", params![key])?;
+        }
+    }
+    let existing_removed: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT key FROM logo_lookups WHERE found = 'removed'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for key in existing_removed {
+        if !removed.contains_key(&key) {
+            conn.execute(
+                "DELETE FROM logo_lookups WHERE key = ?1 AND found = 'removed'",
+                params![key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn upsert_synced_logo(
+    conn: &Connection,
+    key: &str,
+    synced: &SyncedLogo,
+    mode: ImportMode,
+) -> Result<(), SyncError> {
+    let source = synced.meta.source.as_str();
+    let updated_at = &synced.meta.updated_at;
+    if mode == ImportMode::Replace || synced.meta.source == LogoSource::Yours {
+        conn.execute(
+            "INSERT INTO companies (id, key, logo, logo_type, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(key) DO UPDATE SET
+               logo = excluded.logo,
+               logo_type = excluded.logo_type,
+               source = excluded.source,
+               updated_at = excluded.updated_at",
+            params![
+                Uuid::new_v4().to_string(),
+                key,
+                synced.bytes,
+                synced.meta.media_type,
+                source,
+                updated_at
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO companies (id, key, logo, logo_type, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(key) DO UPDATE SET
+               logo = excluded.logo,
+               logo_type = excluded.logo_type,
+               source = excluded.source,
+               updated_at = excluded.updated_at
+             WHERE companies.source <> 'yours'",
+            params![
+                Uuid::new_v4().to_string(),
+                key,
+                synced.bytes,
+                synced.meta.media_type,
+                source,
+                updated_at
+            ],
+        )?;
+    }
+
+    if synced.meta.source == LogoSource::Yours {
+        conn.execute(
+            "DELETE FROM logo_lookups WHERE key = ?1 AND found = 'removed'",
+            params![key],
+        )?;
+    } else {
+        // Record lookup freshness so the receiving device doesn't immediately re-fetch a freshly synced logo.
+        conn.execute(
+            "INSERT INTO logo_lookups (key, found, tried_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET found = excluded.found, tried_at = excluded.tried_at",
+            params![key, source, updated_at],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_removed_logo(conn: &Connection, key: &str, tried_at: &str) -> Result<(), SyncError> {
+    conn.execute(
+        "INSERT INTO logo_lookups (key, found, tried_at) VALUES (?1, 'removed', ?2)
+         ON CONFLICT(key) DO UPDATE SET found = excluded.found, tried_at = excluded.tried_at",
+        params![key, tried_at],
+    )?;
+    conn.execute(
+        "DELETE FROM companies WHERE key = ?1 AND (source <> 'yours' OR updated_at <= ?2)",
+        params![key, tried_at],
     )?;
     Ok(())
 }

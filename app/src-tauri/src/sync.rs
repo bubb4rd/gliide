@@ -23,7 +23,7 @@ use crate::dto::{
     SyncRestoreResult, SyncStatusView,
 };
 use crate::error::{AppError, Result};
-use crate::state::{App, IDENTIFIER, lock};
+use crate::state::{App, Event, IDENTIFIER, lock};
 
 const KEYCHAIN_ACCOUNT: &str = "github-sync-token";
 const ACCOUNT_SETTING: &str = "sync_account";
@@ -371,6 +371,10 @@ pub async fn restore_repo(
     .await??;
 
     let _ = app.reload_after_sync()?;
+    if matches!(outcome, PullOutcome::Applied { .. }) {
+        (app.emit)(Event::Logos);
+        tokio::spawn(crate::logo::fetch_logos(Arc::clone(app)));
+    }
 
     match outcome {
         PullOutcome::EmptyRemote => Err(AppError::other(
@@ -521,6 +525,8 @@ pub async fn sync_now(
         }),
         SyncOutcome::Pulled { report, .. } => {
             let _ = app.reload_after_sync()?;
+            (app.emit)(Event::Logos);
+            tokio::spawn(crate::logo::fetch_logos(Arc::clone(app)));
             Ok(SyncNowResult {
                 outcome: SyncNowOutcome::Pulled,
                 status: status(app)?,
@@ -546,6 +552,8 @@ pub async fn sync_now(
             ..
         } => {
             let _ = app.reload_after_sync()?;
+            (app.emit)(Event::Logos);
+            tokio::spawn(crate::logo::fetch_logos(Arc::clone(app)));
             Ok(SyncNowResult {
                 outcome: SyncNowOutcome::Merged,
                 status: status(app)?,

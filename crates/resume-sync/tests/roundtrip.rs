@@ -12,10 +12,11 @@ use resume_core::feed::{FeedJob, Origin as FeedOrigin};
 use resume_core::salary::{Period, Salary};
 use resume_core::story::{Story, StoryKind, StorySource, StoryTheme};
 use resume_core::suggestions::Suggestions;
-use resume_core::{Bank, Master, Posting, Resume, migrate_v1, resolve};
+use resume_core::{Bank, Master, Posting, Requirements, Resume, migrate_v1, resolve};
 use resume_store::{
-    AppStatus, Application, DigAnswers, FeedState, LiveKind, LiveTurnRow, NewAnalysis, NewFeedJob,
-    Notified, PracticeRow, Rev, Round, RoundState, Spoken, Store, UsageRow,
+    AppStatus, Application, DigAnswers, FeedState, LiveKind, LiveTurnRow, LogoFound, LogoSource,
+    NewAnalysis, NewFeedJob, Notified, PracticeRow, Prep, Rev, Round, RoundState, Spoken, Store,
+    UsageRow,
 };
 use resume_sync::{
     FORMAT_VERSION, ImportMode, SyncError, SyncState, TreeEntry, content_hash, export, import,
@@ -25,6 +26,8 @@ use resume_sync::{
 use serde_json::{Value, json};
 
 const V1: &str = include_str!("../../../fixtures/banks/jane-doe.v1.json");
+const REQUIREMENTS: &str =
+    include_str!("../../../fixtures/requirements/sonnet/northwind-jr-swe.json");
 const SUGGESTIONS: &str =
     include_str!("../../../fixtures/suggestions/jane-doe/northwind-jr-swe.json");
 
@@ -32,6 +35,10 @@ fn jane() -> (Bank, Master) {
     let v1: Resume = serde_json::from_str(V1).unwrap();
     let m = migrate_v1(&v1);
     (m.bank, m.master)
+}
+
+fn requirements() -> Requirements {
+    serde_json::from_str(REQUIREMENTS).unwrap()
 }
 
 fn suggestions() -> Suggestions {
@@ -70,11 +77,16 @@ fn populated_store() -> Store {
         .unwrap();
 
     // A second posting with salary explicitly removed (`Some(None)` -> `kind: "removed"`).
-    let posting_removed_salary = store
-        .put_posting(&Posting::pasted("Systems Engineer at Contoso.".to_owned()))
-        .unwrap();
+    let mut contoso_posting = Posting::pasted("Systems Engineer at Contoso.".to_owned());
+    contoso_posting.company = Some("Contoso".to_owned());
+    let posting_removed_salary = store.put_posting(&contoso_posting).unwrap();
     store
         .set_posting_salary(&posting_removed_salary, None)
+        .unwrap();
+
+    // Extracted requirements on the synced Northwind posting (must sync inside `postings/<id>.json`).
+    store
+        .put_requirements(&posting_id, "k-extract-nw", "sonnet", &requirements(), 6_100)
         .unwrap();
 
     let sug = suggestions();
@@ -177,6 +189,21 @@ fn populated_store() -> Store {
             &debrief.at,
             &json!({ "model": "sonnet", "digs": [], "notes": ["Review CRDTs"] }).to_string(),
         )
+        .unwrap();
+    store
+        .put_prep(&Prep {
+            key: "prep-key-tech-1".into(),
+            round_id: round.id.clone(),
+            json: json!({
+                "focus": "Rust concurrency and Postgres indexing.",
+                "questions": [{ "id": "q1", "group": "resume", "text": "Walk through your Rust service.", "why": "Core role skill", "lines": ["acme.1"], "story": null }],
+                "gaps": [],
+                "ask_them": ["How do you handle migrations?"]
+            })
+            .to_string(),
+            model: "sonnet".into(),
+            at: String::new(),
+        })
         .unwrap();
 
     let live = store.add_live_run(&round.id, 3).unwrap();
@@ -340,8 +367,24 @@ fn populated_store() -> Store {
     store
         .set_feed_posting("fabrikam-1", &feed_posting_id)
         .unwrap();
+    // Synced logos: `northwind` (yours), `contoso` (fetched and referenced by a synced posting), plus a `removed`
+    // tombstone (`badco`). Unreferenced feed-only fetched logo (`fabrikam`) must NOT be exported.
     store
         .put_logo("northwind", b"PNG-BYTES", "image/png")
+        .unwrap();
+    store
+        .put_fetched_logo("contoso", b"<svg/>", "image/svg+xml", LogoSource::Site)
+        .unwrap();
+    store
+        .put_fetched_logo(
+            "fabrikam",
+            b"FEED-ONLY-LOGO",
+            "image/png",
+            LogoSource::Freehire,
+        )
+        .unwrap();
+    store
+        .put_logo_lookup("badco", LogoFound::Removed)
         .unwrap();
     store
         .put_place_lookup("Seattle, WA", Some(r#"{"name":"Seattle"}"#))
@@ -381,6 +424,10 @@ fn lossless_byte_identical_roundtrip_and_allowlist_filtering() {
     assert!(snap1.keys().any(|k| k.starts_with("applications/")));
     assert!(snap1.keys().any(|k| k.starts_with("postings/")));
     assert!(snap1.keys().any(|k| k.starts_with("analyses/")));
+    assert!(snap1.contains_key("logos/index.json"));
+    assert!(snap1.contains_key("logos/northwind.png"));
+    assert!(snap1.contains_key("logos/contoso.svg"));
+    assert!(!snap1.contains_key("logos/fabrikam.png"));
     assert!(snap1.keys().any(|k| k.starts_with("practice/")));
     assert!(snap1.keys().any(|k| k.starts_with("digs/")));
     assert!(snap1.keys().any(|k| k.starts_with("revisions/bank/")));
@@ -398,7 +445,7 @@ fn lossless_byte_identical_roundtrip_and_allowlist_filtering() {
     assert!(!all_text.contains("whats_new_seen"));
     assert!(!all_text.contains("feed_state"));
     assert!(!all_text.contains("Unopened feed job at Fabrikam."));
-    assert!(!all_text.contains("PNG-BYTES"));
+    assert!(!all_text.contains("FEED-ONLY-LOGO"));
     assert!(!all_text.contains("Seattle, WA"));
 
     // Restore into a completely fresh Store and re-export: must be byte-for-byte identical.
@@ -410,11 +457,38 @@ fn lossless_byte_identical_roundtrip_and_allowlist_filtering() {
     assert_eq!(report.applications, 1);
     assert_eq!(report.rounds, 1);
     assert_eq!(report.debriefs, 1);
+    assert_eq!(report.preps, 1);
     assert_eq!(report.postings, 2);
+    assert_eq!(report.requirements, 1);
     assert_eq!(report.analyses, 1);
     assert_eq!(report.practice, 2);
     assert_eq!(report.dig_answers, 1);
     assert_eq!(report.historical_revisions, 2);
+    assert_eq!(report.logos, 2);
+
+    // Verify logos, removed tombstone, requirements, and preps restored cleanly.
+    let nw_logo = restored.logo("northwind").unwrap().unwrap();
+    assert_eq!(nw_logo.bytes, b"PNG-BYTES");
+    assert_eq!(nw_logo.source, LogoSource::Yours);
+    let contoso_logo = restored.logo("contoso").unwrap().unwrap();
+    assert_eq!(contoso_logo.bytes, b"<svg/>");
+    assert_eq!(contoso_logo.source, LogoSource::Site);
+    assert_eq!(
+        restored.logo_lookup("contoso").unwrap().unwrap().found,
+        LogoFound::Site
+    );
+    assert_eq!(
+        restored.logo_lookup("badco").unwrap().unwrap().found,
+        LogoFound::Removed
+    );
+    assert!(restored.logo("fabrikam").unwrap().is_none());
+    assert!(
+        restored
+            .requirements("k-extract-nw", "sonnet")
+            .unwrap()
+            .is_some()
+    );
+    assert!(restored.prep("prep-key-tech-1").unwrap().is_some());
 
     let snap2 = export(&restored).unwrap();
     assert_eq!(
@@ -493,7 +567,14 @@ fn import_preserves_machine_local_settings_paths_and_tables() {
             updated_at: String::new(),
         })
         .unwrap();
-    target.put_logo("localco", b"LOCAL-LOGO", "image/png").unwrap();
+    target
+        .put_fetched_logo(
+            "localfeed",
+            b"LOCAL-FEED-LOGO",
+            "image/png",
+            LogoSource::Freehire,
+        )
+        .unwrap();
 
     import(&target, &snap, ImportMode::Replace).unwrap();
 
@@ -511,14 +592,43 @@ fn import_preserves_machine_local_settings_paths_and_tables() {
     assert_eq!(f["apifyToken"], "target_machine_token");
     assert_eq!(f["background"], false);
 
-    // Local application PDF path survived Replace; local logo table survived untouched.
+    // Local application PDF path survived Replace; unreferenced local feed logo survived while synced logos arrived.
     let app = target.application("app-northwind").unwrap().unwrap();
     assert_eq!(
         app.resume_path.as_deref(),
         Some("C:\\Users\\jane\\Documents\\Resumes\\northwind.pdf")
     );
     assert_eq!(app.status, AppStatus::Applied);
-    assert!(target.logo("localco").unwrap().is_some());
+    assert!(target.logo("localfeed").unwrap().is_some());
+    assert_eq!(target.logo("northwind").unwrap().unwrap().bytes, b"PNG-BYTES");
+}
+
+#[test]
+fn legacy_snapshot_without_logo_index_preserves_local_logos_and_invalid_logos_fail_atomically() {
+    let source = populated_store();
+    let mut legacy = export(&source).unwrap();
+    legacy.retain(|path, _| !path.starts_with("logos/"));
+
+    let target = Store::open_in_memory().unwrap();
+    target.put_logo("keepme", b"KEEP-BYTES", "image/png").unwrap();
+    import(&target, &legacy, ImportMode::Replace).unwrap();
+    assert_eq!(target.logo("keepme").unwrap().unwrap().bytes, b"KEEP-BYTES");
+
+    // Missing logo blob referenced by `logos/index.json` must fail validation without mutating SQLite.
+    let mut broken = export(&source).unwrap();
+    broken.remove("logos/northwind.png");
+    let err = import(&target, &broken, ImportMode::Replace).unwrap_err();
+    assert!(matches!(&err, SyncError::Validation { path, .. } if path == "logos/northwind.png"));
+    assert_eq!(target.logo("keepme").unwrap().unwrap().bytes, b"KEEP-BYTES");
+
+    // Path-traversal key in `logos/index.json` must be rejected.
+    let mut bad_key = export(&source).unwrap();
+    bad_key.insert(
+        "logos/index.json".into(),
+        br#"{"logos":{"../escape":{"file":"../escape.png","media_type":"image/png","source":"yours","updated_at":"2026-12-20T00:00:00Z"}}}"#.to_vec(),
+    );
+    let err = import(&target, &bad_key, ImportMode::Replace).unwrap_err();
+    assert!(matches!(&err, SyncError::Validation { path, .. } if path == "logos/index.json"));
 }
 
 #[test]

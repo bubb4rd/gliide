@@ -1210,6 +1210,7 @@ pub enum HomeMentionKind {
     Skill,
     Application,
     Story,
+    Profile,
 }
 
 /// One `@` mention or `"` quote chip attached to a Home chat message.
@@ -1244,6 +1245,7 @@ pub enum HomeActionDomain {
     Master,
     Jobs,
     Stories,
+    Profile,
     Navigation,
 }
 
@@ -1324,6 +1326,8 @@ pub struct HomeActionCard {
     pub route: Option<String>,
     /// Optional status note after accepting (e.g. exported PDF filename).
     pub result_note: Option<String>,
+    /// Optional ready-to-paste text for external profile/bio suggestions (`domain == "profile"`).
+    pub copy_text: Option<String>,
 }
 
 /// A part of the user's request the agent or Rust validator skipped.
@@ -1380,6 +1384,43 @@ pub struct HomeThreadView {
     pub thread: HomeThreadRow,
     pub turns: Vec<HomeTurnView>,
     pub preview: Option<HomePreviewSnapshot>,
+}
+
+/// Summary of one captured page stored inside a remembered clipped profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ClippedPageSummaryDto {
+    pub section_key: String,
+    pub url: String,
+    pub title: String,
+    pub char_count: u32,
+    pub truncations: Vec<String>,
+    pub captured_at: String,
+}
+
+/// A remembered external profile (LinkedIn, GitHub, portfolio, etc.) clipped via the browser extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ClippedProfileDto {
+    pub id: String,
+    pub platform: String,
+    pub label: String,
+    pub canonical_url: String,
+    pub pages: Vec<ClippedPageSummaryDto>,
+    pub captured_at: String,
+    pub updated_at: String,
+}
+
+/// Emitted as `"profile-clip"` when the browser extension sends a profile or bio page to Home chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProfileClipEvent {
+    pub profile: ClippedProfileDto,
+    pub section_key: String,
+    pub updated: bool,
 }
 
 // ── Jobs ────────────────────────────────────────────────────────────────────────────────────────────────────────

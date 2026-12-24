@@ -1,0 +1,33 @@
+/* The extension sizes to its contents, unlike the desktop webview. */
+html, body {
+  height: auto;
+  overflow: visible;
+}
+html {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+p, h2 {
+  margin: 0;
+  text-wrap: pretty;
+}
+strong {
+  font-weight: var(--weight-medium);
+  color: var(--ink);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-lg);
+  letter-spacing: var(--tracking-lg);
+  font-weight: var(--weight-semibold);
+}
+.brand img {
+  width: var(--control-sm);
+  height: var(--control-sm);
+}
+.error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}

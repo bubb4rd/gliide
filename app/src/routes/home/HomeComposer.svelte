@@ -14,6 +14,8 @@
   import Quote from "@lucide/svelte/icons/quote";
   import Slash from "@lucide/svelte/icons/slash";
   import Square from "@lucide/svelte/icons/square";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import UserRound from "@lucide/svelte/icons/user-round";
   import X from "@lucide/svelte/icons/x";
   import type { HomeMention, HomeMentionKind } from "$lib/api";
   import { makerIcon } from "$lib/agents";
@@ -53,6 +55,7 @@
   }
 
   const SLASH_ITEMS: SlashItem[] = [
+    { cmd: "/profile", label: "Review LinkedIn or social bio", template: "Review my LinkedIn or social profile against my experience bank, master resumes, and saved jobs, and suggest high-impact edits." },
     { cmd: "/cert", label: "Add a certification to resumes", template: "Add my certification to my bank and master resumes: " },
     { cmd: "/skill", label: "Add or remove skills", template: "Add these skills to my experience bank and resume: " },
     { cmd: "/resume", label: "Update or clone a master resume", template: "Update my master resume to " },
@@ -74,26 +77,61 @@
     if (text) prefill(text);
   });
 
+  $effect(() => {
+    if (!home.pendingMentions.length) return;
+    const incoming = home.takeMentions();
+    if (incoming.length) attachMentions(incoming);
+  });
+
   const route = $derived(app.routes.tailor);
   const servedId = $derived(app.models[route.model] || route.model);
   const modelIcon = $derived(makerIcon(servedId) ?? route.info.icon);
   const modelLabel = $derived(servedId ? modelName(servedId) : route.info.name);
   const canSend = $derived(!busy && value.trim().length > 0);
 
+  interface MentionOption {
+    mention: HomeMention;
+    meta: string;
+  }
+
+  function shortDate(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function profileMeta(pageCount: number, capturedAt: string): string {
+    const parts: string[] = [];
+    if (pageCount > 1) parts.push(`${pageCount} pages`);
+    const when = shortDate(capturedAt);
+    if (when) parts.push(when);
+    return parts.join(" · ") || "profile";
+  }
+
   /** Workspace items available for `@` mention chips. */
-  const mentionCandidates = $derived.by<HomeMention[]>(() => {
-    const list: HomeMention[] = [];
+  const mentionCandidates = $derived.by<MentionOption[]>(() => {
+    const list: MentionOption[] = [];
+    for (const p of home.profiles) {
+      list.push({
+        mention: { kind: "profile", id: p.id, label: p.label },
+        meta: profileMeta(p.pages.length, p.capturedAt),
+      });
+    }
     for (const m of app.library?.masters ?? []) {
-      list.push({ kind: "master", id: m.id, label: m.title });
+      list.push({ mention: { kind: "master", id: m.id, label: m.title }, meta: "master" });
     }
     for (const sec of app.library?.sections ?? []) {
-      list.push({ kind: "section", id: sec.id, label: sec.title });
+      list.push({ mention: { kind: "section", id: sec.id, label: sec.title }, meta: "section" });
       for (const e of sec.entries) {
-        list.push({ kind: sec.kind === "skills" ? "skill" : "entry", id: e.id, label: e.name });
+        const kind = sec.kind === "skills" ? "skill" : "entry";
+        list.push({ mention: { kind, id: e.id, label: e.name }, meta: kind });
       }
     }
     for (const a of app.applications.slice(0, 12)) {
-      list.push({ kind: "application", id: a.id, label: `${a.company} · ${a.role}` });
+      list.push({
+        mention: { kind: "application", id: a.id, label: `${a.company} · ${a.role}` },
+        meta: "application",
+      });
     }
     return list;
   });
@@ -101,8 +139,8 @@
   const filteredMentions = $derived.by(() => {
     const q = menuQuery.trim().toLowerCase();
     return mentionCandidates
-      .filter((m) => !mentions.some((x) => x.kind === m.kind && x.id === m.id))
-      .filter((m) => !q || m.label.toLowerCase().includes(q))
+      .filter((c) => !mentions.some((x) => x.kind === c.mention.kind && x.id === c.mention.id))
+      .filter((c) => !q || c.mention.label.toLowerCase().includes(q) || c.meta.toLowerCase().includes(q))
       .slice(0, 8);
   });
 
@@ -140,7 +178,21 @@
     field?.focus();
   }
 
-  export function prefill(text: string) {
+  export function attachMentions(extra: HomeMention[]) {
+    const next = [...mentions];
+    let changed = false;
+    for (const m of extra) {
+      if (!next.some((x) => x.kind === m.kind && x.id === m.id)) {
+        next.push(m);
+        changed = true;
+      }
+    }
+    if (changed) mentions = next;
+    requestAnimationFrame(() => field?.focus());
+  }
+
+  export function prefill(text: string, extraMentions?: HomeMention[]) {
+    if (extraMentions?.length) attachMentions(extraMentions);
     value = text;
     requestAnimationFrame(() => {
       if (!field) return;
@@ -281,7 +333,7 @@
       }
       if ((e.key === "Enter" || e.key === "Tab") && len) {
         e.preventDefault();
-        if (menuKind === "mention") pickMention(filteredMentions[menuIndex]);
+        if (menuKind === "mention") pickMention(filteredMentions[menuIndex].mention);
         else if (menuKind === "quote") pickQuote(filteredQuotes[menuIndex]);
         else pickSlash(filteredSlash[menuIndex]);
         return;
@@ -315,6 +367,7 @@
   }
 
   function mentionIcon(kind: HomeMentionKind) {
+    if (kind === "profile") return UserRound;
     if (kind === "master") return FileText;
     if (kind === "application") return Briefcase;
     return Archive;
@@ -329,21 +382,21 @@
       aria-label={menuKind === "mention" ? "Mention workspace item" : menuKind === "quote" ? "Quote a bullet" : "Quick commands"}
     >
       {#if menuKind === "mention"}
-        {#each filteredMentions as m, i (`${m.kind}-${m.id}`)}
+        {#each filteredMentions as opt, i (`${opt.mention.kind}-${opt.mention.id}`)}
           <button
             type="button"
             class={["popup-item", i === menuIndex && "popup-item--active"]}
             role="option"
             aria-selected={i === menuIndex}
             onpointerenter={(e) => e.pointerType === "mouse" && (menuIndex = i)}
-            onclick={() => pickMention(m)}
+            onclick={() => pickMention(opt.mention)}
           >
-            <Icon icon={mentionIcon(m.kind)} size={14} />
-            <span class="popup-item__label">{m.label}</span>
-            <span class="meta">{m.kind}</span>
+            <Icon icon={mentionIcon(opt.mention.kind)} size={14} />
+            <span class="popup-item__label">{opt.mention.label}</span>
+            <span class="meta">{opt.meta}</span>
           </button>
         {:else}
-          <p class="popup-empty meta">No matching masters, entries, or applications.</p>
+          <p class="popup-empty meta">No matching profiles, masters, entries, or applications.</p>
         {/each}
       {:else if menuKind === "quote"}
         {#each filteredQuotes as q, i (q.entryId)}
@@ -419,14 +472,14 @@
         size="sm"
         square
         icon={AtSign}
-        aria-label="Mention a resume, entry, or application"
+        aria-label="Mention a profile, resume, entry, or application"
         onclick={() => {
           menuKind = menuKind === "mention" ? null : "mention";
           menuQuery = "";
           menuIndex = 0;
           field?.focus();
         }}
-        {@attach tip("Mention a resume, entry, or job (@)")}
+        {@attach tip("Mention a profile, resume, entry, or job (@)")}
       />
       <Button
         variant="ghost"
@@ -491,6 +544,50 @@
             <Icon icon={ClipboardPaste} size={14} />
             <span class="popup-item__label">Paste job posting from clipboard</span>
           </button>
+          <hr class="attach-rule" />
+          {#if home.profiles.length}
+            <p class="attach-head label">Saved profiles</p>
+            {#each home.profiles as p (p.id)}
+              <div class="attach-profile">
+                <button
+                  type="button"
+                  class="popup-item"
+                  onclick={() => {
+                    menuKind = null;
+                    attachMentions([{ kind: "profile", id: p.id, label: p.label }]);
+                  }}
+                >
+                  <Icon icon={UserRound} size={14} />
+                  <span class="popup-item__label">{p.label}</span>
+                  <span class="meta">{profileMeta(p.pages.length, p.capturedAt)}</span>
+                </button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  square
+                  icon={Trash2}
+                  aria-label="Remove {p.label}"
+                  onclick={() => {
+                    mentions = mentions.filter((m) => !(m.kind === "profile" && m.id === p.id));
+                    void home.deleteProfile(p.id);
+                  }}
+                  {@attach tip("Forget clipped profile")}
+                />
+              </div>
+            {/each}
+          {:else}
+            <button
+              type="button"
+              class="popup-item"
+              onclick={() => {
+                menuKind = null;
+                prefill("Help me improve my LinkedIn and social bios based on my experience bank, master resumes, and saved jobs.");
+              }}
+            >
+              <Icon icon={UserRound} size={14} />
+              <span class="popup-item__label">Review LinkedIn or social bio</span>
+            </button>
+          {/if}
         </div>
       </Popover>
     </div>
@@ -646,8 +743,29 @@
   .attach-menu {
     display: grid;
     gap: var(--space-0-5);
-    min-width: 220px;
+    min-width: 248px;
     padding: var(--space-1-5);
+  }
+  .attach-rule {
+    width: 100%;
+    height: 1px;
+    margin: var(--space-1) 0;
+    border: 0;
+    background: var(--line);
+  }
+  .attach-head {
+    margin: 0;
+    padding: var(--space-0-5) var(--space-2);
+  }
+  .attach-profile {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+  .attach-profile .popup-item {
+    flex: 1;
+    min-width: 0;
   }
   .popup-item {
     display: flex;

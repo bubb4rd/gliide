@@ -8,7 +8,8 @@ use tauri::{AppHandle, State};
 
 use crate::dto::{
     Accepted, AgentStatus, AppError, AppStatus, ApplicationRow, BankEdit, BenchEstimate, BenchPlan,
-    BenchRunStatus, BenchmarkView, CoverPart, CoverView, CustomEdit, Debrief, DebriefView,
+    BenchRunStatus, BenchmarkView, ClippedProfileDto, CoverPart, CoverView, CustomEdit, Debrief,
+    DebriefView,
     Decision, DigAnswer, DigCapture, DigQuestions, EditTargets, EntryEdit, EntryView, Exported,
     ExtensionBridgeStatus, FeedSettingsDto, FeedSettingsView, FeedView, FolderPdf, FolderView,
     HomeActionPatch, HomeMention, HomeThreadRow, HomeThreadView, ImportChoices, ImportView,
@@ -308,6 +309,16 @@ pub async fn home_tweak(
 #[tauri::command]
 pub async fn home_undo(app: St<'_>, turn: String, cards: Vec<String>) -> Res<HomeThreadView> {
     blocking(&app, move |app| home_chat::undo(app, &turn, &cards)).await
+}
+
+#[tauri::command]
+pub async fn home_profiles(app: St<'_>) -> Res<Vec<ClippedProfileDto>> {
+    blocking(&app, home_chat::profiles).await
+}
+
+#[tauri::command]
+pub async fn home_delete_profile(app: St<'_>, id: String) -> Res<Vec<ClippedProfileDto>> {
+    blocking(&app, move |app| home_chat::delete_profile(app, &id)).await
 }
 
 // ── The export folder ──

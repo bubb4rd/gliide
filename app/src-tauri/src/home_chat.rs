@@ -19,18 +19,18 @@ use resume_core::{Master, Requirements, resolve};
 use resume_llm::Llm;
 use resume_llm::home::{
     self, HomeAction, HomeActionKind, HomeAppSummary, HomeAttachedPdf, HomeGapSummary, HomeInput,
-    HomeMasterSummary, HomeMentionSummary, HomeReply, HomeStorySummary, HomeTemplateSummary,
-    HomeTurnSummary,
+    HomeMasterSummary, HomeMentionSummary, HomeProfilePageSummary, HomeProfileSummary, HomeReply,
+    HomeStorySummary, HomeTemplateSummary, HomeTurnSummary,
 };
 use resume_render::{FontOptions, Renderer, Template};
-use resume_store::{Application, ChatThreadRow, ChatTurnRow, Rev, Round};
+use resume_store::{Application, ChatThreadRow, ChatTurnRow, ClippedProfileRow, Rev, Round};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
-    AppStatus, Feature, HomeActionCard, HomeActionDomain, HomeActionPatch, HomeActionState,
-    HomeDiffKind, HomeDiffLine, HomeMention, HomeMentionKind, HomePreviewSnapshot, HomeSkipped,
-    HomeThreadRow, HomeThreadView, HomeTurnView, RoundDraft, RoundKind, Stage, StoryDraft,
-    StorySource, StoryTheme,
+    AppStatus, ClippedPageSummaryDto, ClippedProfileDto, Feature, HomeActionCard, HomeActionDomain,
+    HomeActionPatch, HomeActionState, HomeDiffKind, HomeDiffLine, HomeMention, HomeMentionKind,
+    HomePreviewSnapshot, HomeSkipped, HomeThreadRow, HomeThreadView, HomeTurnView, RoundDraft,
+    RoundKind, Stage, StoryDraft, StorySource, StoryTheme,
 };
 use crate::error::{AppError, Result};
 use crate::state::{App, DEFAULT_TEMPLATE, blocking, lock, model_call};
@@ -164,6 +164,8 @@ struct StoredCard {
     route: Option<String>,
     result_note: Option<String>,
     #[serde(default)]
+    copy_text: Option<String>,
+    #[serde(default)]
     created_refs: HashMap<usize, CreatedRef>,
     #[serde(default)]
     undo: Option<UndoSnapshot>,
@@ -214,6 +216,7 @@ impl StoredCard {
             undoable: self.state == HomeActionState::Accepted && self.undo.is_some(),
             route: self.route.clone(),
             result_note: self.result_note.clone(),
+            copy_text: self.copy_text.clone(),
         }
     }
 }
@@ -265,6 +268,45 @@ pub fn search_threads(app: &App, query: &str) -> Result<Vec<HomeThreadRow>> {
 
 pub fn open_thread(app: &App, thread_id: &str) -> Result<HomeThreadView> {
     build_thread_view(app, thread_id)
+}
+
+/// Lists remembered clipped profiles (LinkedIn, GitHub, portfolios, etc.) for Home chat `@` mentions and attach menu.
+pub fn profiles(app: &App) -> Result<Vec<ClippedProfileDto>> {
+    Ok(lock(&app.store)
+        .clipped_profiles()?
+        .iter()
+        .map(profile_dto)
+        .collect())
+}
+
+/// Deletes a remembered clipped profile and returns the remaining list.
+pub fn delete_profile(app: &App, id: &str) -> Result<Vec<ClippedProfileDto>> {
+    lock(&app.store).delete_clipped_profile(id)?;
+    profiles(app)
+}
+
+pub fn profile_dto(row: &ClippedProfileRow) -> ClippedProfileDto {
+    let captured_keys: HashSet<&str> = row.pages.iter().map(|p| p.section_key.as_str()).collect();
+    ClippedProfileDto {
+        id: row.id.clone(),
+        platform: row.platform.clone(),
+        label: row.label.clone(),
+        canonical_url: row.canonical_url.clone(),
+        pages: row
+            .pages
+            .iter()
+            .map(|p| ClippedPageSummaryDto {
+                section_key: p.section_key.clone(),
+                url: p.url.clone(),
+                title: p.title.clone(),
+                char_count: u32::try_from(p.text.chars().count()).unwrap_or(u32::MAX),
+                truncations: unresolved_truncations(&p.truncations, &captured_keys),
+                captured_at: p.captured_at.clone(),
+            })
+            .collect(),
+        captured_at: row.captured_at.clone(),
+        updated_at: row.updated_at.clone(),
+    }
 }
 
 // ── Sending a message ───────────────────────────────────────────────────────────────────────────────────────────
@@ -728,8 +770,13 @@ pub fn undo(app: &App, turn_id: &str, card_ids: &[String]) -> Result<HomeThreadV
         for tid in &snap.created_templates {
             let _ = templates::delete_custom(app, tid, true);
         }
-        cards[idx].state = HomeActionState::Undone;
-        cards[idx].result_note = Some("Undone".to_owned());
+        if cards[idx].domain == HomeActionDomain::Profile {
+            cards[idx].state = HomeActionState::Pending;
+            cards[idx].result_note = None;
+        } else {
+            cards[idx].state = HomeActionState::Undone;
+            cards[idx].result_note = Some("Undone".to_owned());
+        }
     }
     if touched_csv {
         let _ = export::write_csv(app);
@@ -785,7 +832,7 @@ fn pack_context(
         })
         .unwrap_or_default();
 
-    let (applications, stories_list, stored_reqs) = {
+    let (applications, stories_list, stored_reqs, stored_profiles) = {
         let store = lock(&app.store);
         let mut next = store.next_rounds()?;
         let apps = store
@@ -826,7 +873,8 @@ fn pack_context(
                 reqs.push(r);
             }
         }
-        (apps, sts, reqs)
+        let profs = store.clipped_profiles()?;
+        (apps, sts, reqs, profs)
     };
 
     let template_summaries = pack_templates(app, message)?;
@@ -836,6 +884,7 @@ fn pack_context(
         .unwrap_or_default();
     let top_gaps = compute_top_gaps(&master_resumes, &stored_reqs);
     let attached_pdfs = read_referenced_pdfs(app, message);
+    let profile_summaries = pack_profiles(&stored_profiles, mentions, existing_turns, message);
 
     let history: Vec<HomeTurnSummary> = existing_turns
         .iter()
@@ -869,12 +918,138 @@ fn pack_context(
         templates: &template_summaries,
         top_gaps: &top_gaps,
         attached_pdfs: &attached_pdfs,
+        profiles: &profile_summaries,
         applications: &applications,
         stories: &stories_list,
         history: &history,
         mentions: &mention_summaries,
         message,
     }))
+}
+
+fn wants_profile_text(
+    profile: &ClippedProfileRow,
+    mentions: &[HomeMention],
+    existing_turns: &[ChatTurnRow],
+    message: &str,
+) -> bool {
+    if mentions
+        .iter()
+        .any(|m| m.kind == HomeMentionKind::Profile && m.id == profile.id)
+    {
+        return true;
+    }
+    let mut hay = message.to_lowercase();
+    for t in existing_turns.iter().rev().take(2) {
+        hay.push(' ');
+        hay.push_str(&t.ask.to_lowercase());
+    }
+    if hay.contains(&profile.platform.to_lowercase()) || hay.contains(&profile.label.to_lowercase())
+    {
+        return true;
+    }
+    const KEYWORDS: &[&str] = &[
+        "linkedin",
+        "profile",
+        "bio",
+        "headline",
+        "about section",
+        "social",
+        "github",
+        "portfolio",
+        "bluesky",
+        "twitter",
+        "outreach",
+        "connection note",
+        "pin skills",
+        "top skills",
+    ];
+    KEYWORDS.iter().any(|kw| hay.contains(kw))
+}
+
+/// Drops truncation notices whose corresponding LinkedIn detail sub-page is already captured on the same profile.
+fn unresolved_truncations(truncations: &[String], captured_keys: &HashSet<&str>) -> Vec<String> {
+    truncations
+        .iter()
+        .filter(|tr| {
+            let lower = tr.to_lowercase();
+            let covered = [
+                ("skill", "details/skills"),
+                ("certification", "details/certifications"),
+                ("license", "details/certifications"),
+                ("project", "details/projects"),
+                ("experience", "details/experience"),
+                ("education", "details/education"),
+                ("recommendation", "details/recommendations"),
+                ("course", "details/courses"),
+                ("honor", "details/honors"),
+                ("award", "details/honors"),
+                ("publication", "details/publications"),
+                ("volunteer", "details/volunteering-experiences"),
+            ]
+            .iter()
+            .any(|(kw, key)| lower.contains(kw) && captured_keys.contains(key));
+            !covered
+        })
+        .cloned()
+        .collect()
+}
+
+fn pack_profiles(
+    profiles: &[ClippedProfileRow],
+    mentions: &[HomeMention],
+    existing_turns: &[ChatTurnRow],
+    message: &str,
+) -> Vec<HomeProfileSummary> {
+    const MAX_PROFILE_CHARS: usize = 16_000;
+
+    profiles
+        .iter()
+        .take(6)
+        .map(|p| {
+            let expand = wants_profile_text(p, mentions, existing_turns, message);
+            let captured_keys: HashSet<&str> =
+                p.pages.iter().map(|pg| pg.section_key.as_str()).collect();
+            let mut remaining = MAX_PROFILE_CHARS;
+            let pages = p
+                .pages
+                .iter()
+                .map(|pg| {
+                    let char_count = pg.text.chars().count();
+                    let text = if expand && remaining > 0 {
+                        let out = if char_count > remaining {
+                            let cut: String = pg.text.chars().take(remaining).collect();
+                            remaining = 0;
+                            format!("{cut}\n…(truncated for prompt budget)")
+                        } else {
+                            remaining = remaining.saturating_sub(char_count);
+                            pg.text.clone()
+                        };
+                        Some(out)
+                    } else {
+                        None
+                    };
+                    HomeProfilePageSummary {
+                        section_key: pg.section_key.clone(),
+                        url: pg.url.clone(),
+                        title: pg.title.clone(),
+                        captured_at: pg.captured_at.clone(),
+                        truncations: unresolved_truncations(&pg.truncations, &captured_keys),
+                        text,
+                        char_count,
+                    }
+                })
+                .collect();
+            HomeProfileSummary {
+                id: p.id.clone(),
+                platform: p.platform.clone(),
+                label: p.label.clone(),
+                canonical_url: p.canonical_url.clone(),
+                captured_at: p.captured_at.clone(),
+                pages,
+            }
+        })
+        .collect()
 }
 
 fn wants_template_source(message: &str, custom_ids: &[String]) -> bool {
@@ -1749,6 +1924,17 @@ fn dry_run_single_op(
             }
             Ok(None)
         }
+        HomeActionKind::ProfileSuggest => {
+            if action.title.is_empty() {
+                return Err(AppError::other("A profile suggestion needs a title"));
+            }
+            if action.text.is_empty() && action.items.is_empty() && action.remove_items.is_empty() {
+                return Err(AppError::other(
+                    "Include copy-ready wording or concrete items for the profile change",
+                ));
+            }
+            Ok(None)
+        }
         HomeActionKind::UiNavigate => {
             if !action.place.starts_with('/') {
                 return Err(AppError::other("Navigation route must start with /"));
@@ -1972,6 +2158,10 @@ fn apply_card_sync(
                 }
                 undo_has_changes = true;
                 result_note = Some(format!("Saved story “{}”", saved.title));
+            }
+            HomeActionKind::ProfileSuggest => {
+                undo_has_changes = true;
+                result_note = Some("Marked done".to_owned());
             }
             HomeActionKind::UiNavigate => {
                 route = Some(a.place.clone());
@@ -2219,6 +2409,7 @@ fn build_coalesced_section_entry_card(
         tweakable: true,
         route: Some("/bank".to_owned()),
         result_note: None,
+        copy_text: None,
         created_refs: HashMap::new(),
         undo: None,
     }
@@ -2251,6 +2442,7 @@ fn build_single_card(
         tweakable: is_tweakable(a.kind),
         route: default_route(&a),
         result_note: None,
+        copy_text: None,
         created_refs: HashMap::new(),
         undo: None,
     };
@@ -2832,6 +3024,98 @@ fn refresh_card_presentation(
                 }
             }
         }
+        HomeActionKind::ProfileSuggest => {
+            card.breadcrumb = if a.subtitle.is_empty() {
+                "Profile".into()
+            } else {
+                a.subtitle.clone()
+            };
+            card.title = a.title.clone();
+            let op = a.op.to_lowercase();
+            if op == "remove" {
+                for item in &a.remove_items {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Remove,
+                        label: "Remove".into(),
+                        text: item.clone(),
+                    });
+                }
+                if !a.text.is_empty() {
+                    if a.remove_items.is_empty() {
+                        card.lines.push(HomeDiffLine {
+                            kind: HomeDiffKind::Remove,
+                            label: "Remove".into(),
+                            text: a.text.clone(),
+                        });
+                    } else {
+                        card.lines.push(HomeDiffLine {
+                            kind: HomeDiffKind::Context,
+                            label: "Note".into(),
+                            text: a.text.clone(),
+                        });
+                    }
+                }
+                card.copy_text = None;
+            } else if op == "reorder" {
+                for (i, item) in a.items.iter().enumerate() {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Add,
+                        label: format!("#{}", i + 1),
+                        text: item.clone(),
+                    });
+                }
+                for item in &a.remove_items {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Remove,
+                        label: "Move down".into(),
+                        text: item.clone(),
+                    });
+                }
+                if !a.text.is_empty() {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Context,
+                        label: "Note".into(),
+                        text: a.text.clone(),
+                    });
+                }
+                card.copy_text = if !a.items.is_empty() {
+                    Some(a.items.join("\n"))
+                } else if !a.text.is_empty() {
+                    Some(a.text.clone())
+                } else {
+                    None
+                };
+            } else {
+                for item in &a.remove_items {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Remove,
+                        label: "Remove".into(),
+                        text: item.clone(),
+                    });
+                }
+                if !a.text.is_empty() {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Add,
+                        label: if op == "add" { "Add" } else { "Suggested" }.into(),
+                        text: a.text.clone(),
+                    });
+                }
+                for item in &a.items {
+                    card.lines.push(HomeDiffLine {
+                        kind: HomeDiffKind::Add,
+                        label: "Item".into(),
+                        text: item.clone(),
+                    });
+                }
+                card.copy_text = if !a.text.is_empty() {
+                    Some(a.text.clone())
+                } else if !a.items.is_empty() {
+                    Some(a.items.join("\n"))
+                } else {
+                    None
+                };
+            }
+        }
         HomeActionKind::UiNavigate => {
             card.breadcrumb = "Navigation".into();
             card.title = if a.title.is_empty() {
@@ -3108,6 +3392,7 @@ fn action_domain(kind: HomeActionKind) -> HomeActionDomain {
             HomeActionDomain::Jobs
         }
         HomeActionKind::StorySave => HomeActionDomain::Stories,
+        HomeActionKind::ProfileSuggest => HomeActionDomain::Profile,
         HomeActionKind::UiNavigate => HomeActionDomain::Navigation,
     }
 }
@@ -3249,6 +3534,7 @@ fn mention_kind_str(kind: HomeMentionKind) -> &'static str {
         HomeMentionKind::Skill => "skill",
         HomeMentionKind::Application => "application",
         HomeMentionKind::Story => "story",
+        HomeMentionKind::Profile => "profile",
     }
 }
 
@@ -3749,6 +4035,154 @@ mod tests {
             packed.contains("Splunk (tool, missing on masters in 1 postings)"),
             "expected skill gap in:\n{packed}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn profile_context_and_suggest_card_lifecycle() {
+        let (app, dir, _master_id, _edu_id) = seeded_app("profile-suggest");
+
+        let profile_id = {
+            let store = lock(&app.store);
+            let (p, _) = store
+                .upsert_clipped_profile(
+                    "linkedin",
+                    "LinkedIn · Jane Doe",
+                    "https://www.linkedin.com/in/jane-doe",
+                    resume_store::ClippedPage {
+                        section_key: "main".into(),
+                        url: "https://www.linkedin.com/in/jane-doe/".into(),
+                        title: "Jane Doe | LinkedIn".into(),
+                        text: "Jane Doe\nCS Student\nLincoln High School".into(),
+                        truncations: vec![
+                            "Show all 24 skills".into(),
+                            "Show all 3 projects".into(),
+                        ],
+                        captured_at: "2026-12-23T18:00:00Z".into(),
+                    },
+                )
+                .unwrap();
+            store
+                .upsert_clipped_profile(
+                    "linkedin",
+                    "LinkedIn · Skills",
+                    "https://www.linkedin.com/in/jane-doe",
+                    resume_store::ClippedPage {
+                        section_key: "details/skills".into(),
+                        url: "https://www.linkedin.com/in/jane-doe/details/skills/".into(),
+                        title: "Skills | Jane Doe | LinkedIn".into(),
+                        text: "Rust\nTypeScript\nDocker".into(),
+                        truncations: vec![],
+                        captured_at: "2026-12-23T18:01:00Z".into(),
+                    },
+                )
+                .unwrap();
+            p.id
+        };
+
+        // Unrelated ask summarizes the profile without dumping full text.
+        let compact = pack_context(&app, &[], &[], "Rename my master resume").unwrap();
+        assert!(compact.contains("LinkedIn · Jane Doe"));
+        assert!(compact.contains("omitted unless asked about this profile"));
+
+        // Profile ask expands full pages, resolves the covered skills truncation, and preserves unresolved projects truncation.
+        let expanded = pack_context(
+            &app,
+            &[],
+            &[HomeMention {
+                kind: HomeMentionKind::Profile,
+                id: profile_id.clone(),
+                label: "LinkedIn · Jane Doe".into(),
+            }],
+            "Suggest headline and cleanup edits",
+        )
+        .unwrap();
+        assert!(expanded.contains("Lincoln High School"));
+        assert!(expanded.contains("Rust\nTypeScript\nDocker"));
+        assert!(!expanded.contains("Show all 24 skills"));
+        assert!(expanded.contains("Show all 3 projects"));
+
+        // Profile suggestion cards support copy_text, tweak, mark-done (accept), and undo back to Pending.
+        let thread = create_thread(&app).unwrap();
+        let plan = HomeReply {
+            title: "Tighten LinkedIn profile".into(),
+            reply: "Drafted a tighter headline and flagged high school for removal.".into(),
+            actions: vec![
+                HomeAction {
+                    target_id: profile_id.clone(),
+                    op: "rewrite".into(),
+                    subtitle: "LinkedIn · Headline".into(),
+                    title: "Update headline to reflect backend Rust work".into(),
+                    text: "Software Engineer | Rust · TypeScript · Distributed Systems".into(),
+                    ..HomeAction::empty(
+                        HomeActionKind::ProfileSuggest,
+                        "Replaces generic student headline with grounded Bank skills.",
+                    )
+                },
+                HomeAction {
+                    target_id: profile_id,
+                    op: "remove".into(),
+                    subtitle: "LinkedIn · Education".into(),
+                    title: "Remove Lincoln High School".into(),
+                    remove_items: vec!["Lincoln High School".into()],
+                    ..HomeAction::empty(
+                        HomeActionKind::ProfileSuggest,
+                        "High school is superseded by your CS degree and internships.",
+                    )
+                },
+            ],
+            skipped: vec![],
+            questions: vec![],
+        };
+
+        let view = persist_planned_turn(
+            &app,
+            &thread.id,
+            true,
+            "Review my LinkedIn",
+            &[],
+            "claude",
+            "sonnet",
+            1200,
+            plan,
+        )
+        .unwrap();
+        let turn = &view.turns[0];
+        assert_eq!(turn.cards.len(), 2);
+        assert_eq!(turn.cards[0].domain, HomeActionDomain::Profile);
+        assert_eq!(
+            turn.cards[0].copy_text.as_deref(),
+            Some("Software Engineer | Rust · TypeScript · Distributed Systems")
+        );
+        assert_eq!(turn.cards[1].copy_text, None);
+
+        let tweaked = tweak(
+            &app,
+            &turn.id,
+            &turn.cards[0].id,
+            HomeActionPatch {
+                text: Some("Software Engineer | Rust & Distributed Systems".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tweaked.turns[0].cards[0].copy_text.as_deref(),
+            Some("Software Engineer | Rust & Distributed Systems")
+        );
+
+        let done = accept(&app, &turn.id, vec![turn.cards[0].id.clone()])
+            .await
+            .unwrap();
+        assert_eq!(done.turns[0].cards[0].state, HomeActionState::Accepted);
+        assert_eq!(
+            done.turns[0].cards[0].result_note.as_deref(),
+            Some("Marked done")
+        );
+
+        let undone = undo(&app, &turn.id, &[turn.cards[0].id.clone()]).unwrap();
+        assert_eq!(undone.turns[0].cards[0].state, HomeActionState::Pending);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

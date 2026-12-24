@@ -5,6 +5,12 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "$lib/ui/*": ["../app/src/lib/ui/*"],
+      "svelte": ["./node_modules/svelte"],
+      "svelte/elements": ["./node_modules/svelte/elements"],
+      "@lucide/svelte": ["./node_modules/@lucide/svelte"]
+    },
     "types": ["node"]
   }
 }

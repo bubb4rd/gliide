@@ -47,6 +47,7 @@
       app.refreshApplications(),
       feed.refresh(),
       home.refreshThreads(),
+      home.refreshProfiles(),
     ]);
 
     let stopped = false;

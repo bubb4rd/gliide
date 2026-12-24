@@ -355,10 +355,10 @@
 
   const bridgeLine = $derived.by(() => {
     if (!ext?.enabled) {
-      return `Off by default. Turn on to let the gliide browser extension (Chrome, Helium, Firefox) send job postings directly to ${deviceLabel} over 127.0.0.1.`;
+      return `Off by default. Turn on to let the gliide browser extension (Chrome, Helium, Firefox) send job postings and profiles directly to ${deviceLabel} over 127.0.0.1.`;
     }
     if (bridge?.listening && bridge.port) {
-      return `Listening on 127.0.0.1:${bridge.port} (${deviceLabel} only). Click the gliide extension icon on any job page to send it straight here.`;
+      return `Listening on 127.0.0.1:${bridge.port} (${deviceLabel} only). Click the gliide extension icon on any job posting or profile page to send it straight here.`;
     }
     if (bridge?.error) return bridge.error;
     return "Starting local listener on 127.0.0.1…";

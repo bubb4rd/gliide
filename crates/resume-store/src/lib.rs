@@ -51,6 +51,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("spoken.sql"),
     include_str!("live.sql"),
     include_str!("chats.sql"),
+    include_str!("retired_network.sql"),
+    include_str!("profiles.sql"),
 ];
 
 /// How long after a round ends its debrief is due (Up next, the Applications list); later, it's left be.
@@ -593,6 +595,20 @@ pub struct Cover {
     pub updated_at: String,
 }
 
+/// A company's key for logo lookup and sync: lowercase, runs of anything but letters and digits as one `_`, trimmed of
+/// `_`, so `Northwind Traders, Inc.` and `northwind traders inc` share one logo.
+pub fn company_key(company: &str) -> String {
+    let mut out = String::with_capacity(company.len());
+    for c in company.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_owned()
+}
+
 /// A company's logo as stored, by company key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logo {
@@ -717,6 +733,31 @@ pub struct ChatTurnRow {
     pub questions_json: String,
     pub preview_master_id: Option<String>,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One captured page belonging to a clipped external profile (e.g. `"main"` or `"details/skills"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClippedPage {
+    pub section_key: String,
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    #[serde(default)]
+    pub truncations: Vec<String>,
+    pub captured_at: String,
+}
+
+/// An external profile (LinkedIn, GitHub, portfolio, social bio) clipped via the browser extension and remembered for
+/// Home chat (`profiles.sql`). Sub-pages of the same profile merge under one `canonical_url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClippedProfileRow {
+    pub id: String,
+    pub platform: String,
+    pub label: String,
+    pub canonical_url: String,
+    pub pages: Vec<ClippedPage>,
+    pub captured_at: String,
     pub updated_at: String,
 }
 
@@ -1076,6 +1117,21 @@ impl Store {
         Ok(())
     }
 
+    /// The newest Extract output stored under `resume_pipeline::extract_key`, regardless of which model produced it.
+    /// Lets another device or route reuse an already-extracted posting (and keep `suggest_key` stable) instead of
+    /// paying for another Extract call.
+    pub fn requirements_for_key(&self, key: &str) -> Result<Option<Requirements>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM requirements WHERE key = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| from_json(&j)).transpose()
+    }
+
     /// The posting's most recently stored requirements, whatever their key and model.
     pub fn latest_requirements(
         &self,
@@ -1099,6 +1155,34 @@ impl Store {
         self.analysis_where(
             "key = ?1 AND model = ?2 ORDER BY created_at DESC, rowid DESC",
             &[key, model],
+        )
+    }
+
+    /// The newest analysis stored under `resume_pipeline::suggest_key`, regardless of which model produced it.
+    pub fn analysis_for_key(&self, key: &str) -> Result<Option<AnalysisRow>, StoreError> {
+        self.analysis_where("key = ?1 ORDER BY created_at DESC, rowid DESC", &[key])
+    }
+
+    /// The newest analysis stored for this exact posting, bank revision, master revision, and mode, regardless of
+    /// `suggest_key` or model. Covers synced analyses whose requirements were re-extracted on another device.
+    pub fn analysis_for_revs(
+        &self,
+        posting_id: &str,
+        bank_rev: &Rev,
+        master_id: &str,
+        master_rev: &Rev,
+        mode: Mode,
+    ) -> Result<Option<AnalysisRow>, StoreError> {
+        self.analysis_where(
+            "posting_id = ?1 AND bank_rev = ?2 AND master_id = ?3 AND master_rev = ?4 AND mode = ?5
+             ORDER BY opened_at DESC, created_at DESC, rowid DESC",
+            &[
+                posting_id,
+                &bank_rev.0,
+                master_id,
+                &master_rev.0,
+                mode_name(mode),
+            ],
         )
     }
 
@@ -3046,6 +3130,202 @@ impl Store {
         tx.commit()?;
         self.chat_turn(turn_id)?
             .ok_or_else(|| not_found("chat turn", turn_id))
+    }
+
+    // Clipped profiles remembered for Home chat.
+
+    /// Lists remembered clipped profiles, newest updated first.
+    pub fn clipped_profiles(&self) -> Result<Vec<ClippedProfileRow>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, platform, label, canonical_url, pages_json, captured_at, updated_at
+             FROM clipped_profiles
+             ORDER BY updated_at DESC, id ASC",
+        )?;
+        let raw = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (id, platform, label, canonical_url, pages_json, captured_at, updated_at) in raw {
+            let pages: Vec<ClippedPage> = from_json(&pages_json)?;
+            out.push(ClippedProfileRow {
+                id,
+                platform,
+                label,
+                canonical_url,
+                pages,
+                captured_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reads one remembered clipped profile by id.
+    pub fn clipped_profile(&self, id: &str) -> Result<Option<ClippedProfileRow>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, platform, label, canonical_url, pages_json, captured_at, updated_at
+                 FROM clipped_profiles
+                 WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((id, platform, label, canonical_url, pages_json, captured_at, updated_at)) => {
+                Ok(Some(ClippedProfileRow {
+                    id,
+                    platform,
+                    label,
+                    canonical_url,
+                    pages: from_json(&pages_json)?,
+                    captured_at,
+                    updated_at,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Inserts or updates a clipped profile keyed by `canonical_url`.
+    ///
+    /// When a profile with `canonical_url` already exists, replaces any existing page with the same `section_key` or
+    /// appends the new sub-page (keeping `"main"` first, capped at 12 pages). Refreshes `label` when capturing `"main"`
+    /// (or when the previous label was generic). Returns `(row, updated)` where `updated` is `true` if merged into an
+    /// existing remembered profile.
+    pub fn upsert_clipped_profile(
+        &self,
+        platform: &str,
+        label: &str,
+        canonical_url: &str,
+        mut page: ClippedPage,
+    ) -> Result<(ClippedProfileRow, bool), StoreError> {
+        const MAX_PAGES: usize = 12;
+
+        let tx = self.conn.unchecked_transaction()?;
+        let at = now();
+        if page.captured_at.trim().is_empty() {
+            page.captured_at = at.clone();
+        }
+        let existing = tx
+            .query_row(
+                "SELECT id, platform, label, pages_json FROM clipped_profiles WHERE canonical_url = ?1",
+                [canonical_url],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (id, final_platform, final_label, pages, updated) = match existing {
+            Some((id, prev_platform, prev_label, pages_json)) => {
+                let mut pages: Vec<ClippedPage> = from_json(&pages_json)?;
+                if let Some(pos) = pages.iter().position(|p| p.section_key == page.section_key) {
+                    pages[pos] = page.clone();
+                } else {
+                    pages.push(page.clone());
+                }
+                // Keep `"main"` first, then newest sub-pages, capped at MAX_PAGES.
+                pages.sort_by(|a, b| {
+                    let a_main = a.section_key == "main";
+                    let b_main = b.section_key == "main";
+                    b_main
+                        .cmp(&a_main)
+                        .then_with(|| b.captured_at.cmp(&a.captured_at))
+                });
+                if pages.len() > MAX_PAGES {
+                    pages.truncate(MAX_PAGES);
+                }
+                let next_label = if !label.trim().is_empty()
+                    && (page.section_key == "main" || prev_label.trim().is_empty())
+                {
+                    label.trim().to_owned()
+                } else {
+                    prev_label
+                };
+                let next_platform = if !platform.trim().is_empty() {
+                    platform.trim().to_owned()
+                } else {
+                    prev_platform
+                };
+                let json = serde_json::to_string(&pages)?;
+                tx.execute(
+                    "UPDATE clipped_profiles
+                     SET platform = ?2, label = ?3, pages_json = ?4, captured_at = ?5, updated_at = ?5
+                     WHERE id = ?1",
+                    params![id, next_platform, next_label, json, at],
+                )?;
+                (id, next_platform, next_label, pages, true)
+            }
+            None => {
+                let id = new_id();
+                let pages = vec![page];
+                let json = serde_json::to_string(&pages)?;
+                let final_platform = platform.trim().to_owned();
+                let final_label = label.trim().to_owned();
+                tx.execute(
+                    "INSERT INTO clipped_profiles
+                        (id, platform, label, canonical_url, pages_json, captured_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![
+                        id,
+                        final_platform,
+                        final_label,
+                        canonical_url,
+                        json,
+                        at,
+                    ],
+                )?;
+                (id, final_platform, final_label, pages, false)
+            }
+        };
+        tx.commit()?;
+        Ok((
+            ClippedProfileRow {
+                id,
+                platform: final_platform,
+                label: final_label,
+                canonical_url: canonical_url.to_owned(),
+                pages,
+                captured_at: at.clone(),
+                updated_at: at,
+            },
+            updated,
+        ))
+    }
+
+    /// Removes a remembered clipped profile. Returns `true` if a row existed.
+    pub fn delete_clipped_profile(&self, id: &str) -> Result<bool, StoreError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM clipped_profiles WHERE id = ?1", [id])?;
+        Ok(n > 0)
     }
 
     // Settings.

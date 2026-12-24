@@ -1,5 +1,5 @@
 use resume_core::{Resume, migrate_v1};
-use resume_store::Store;
+use resume_store::{ClippedPage, Store};
 
 #[test]
 fn chat_threads_and_turns_lifecycle_and_search() {
@@ -103,4 +103,138 @@ fn bank_at_and_delete_master_support_exact_undo() {
     assert!(store.delete_master(&m.master.id).unwrap());
     assert!(store.master(&m.master.id).unwrap().is_none());
     assert!(!store.delete_master(&m.master.id).unwrap());
+}
+
+#[test]
+fn clipped_profiles_upsert_stacks_subpages_and_preserves_main_label() {
+    let store = Store::open_in_memory().unwrap();
+    assert!(store.clipped_profiles().unwrap().is_empty());
+
+    let (p1, updated) = store
+        .upsert_clipped_profile(
+            "linkedin",
+            "LinkedIn · Jane Doe",
+            "https://www.linkedin.com/in/jane-doe",
+            ClippedPage {
+                section_key: "main".into(),
+                url: "https://www.linkedin.com/in/jane-doe/".into(),
+                title: "Jane Doe | LinkedIn".into(),
+                text: "Jane Doe\nSoftware Engineer".into(),
+                truncations: vec!["Show all 24 skills".into()],
+                captured_at: String::new(),
+            },
+        )
+        .unwrap();
+    assert!(!updated);
+    assert_eq!(p1.pages.len(), 1);
+    assert_eq!(p1.label, "LinkedIn · Jane Doe");
+
+    // Clipping the skills detail page merges onto the same canonical profile without overwriting its main label.
+    let (p2, updated) = store
+        .upsert_clipped_profile(
+            "linkedin",
+            "LinkedIn · Skills",
+            "https://www.linkedin.com/in/jane-doe",
+            ClippedPage {
+                section_key: "details/skills".into(),
+                url: "https://www.linkedin.com/in/jane-doe/details/skills/".into(),
+                title: "Skills | Jane Doe | LinkedIn".into(),
+                text: "Rust\nTypeScript\nCompTIA Security+".into(),
+                truncations: vec![],
+                captured_at: String::new(),
+            },
+        )
+        .unwrap();
+    assert!(updated);
+    assert_eq!(p2.id, p1.id);
+    assert_eq!(p2.label, "LinkedIn · Jane Doe");
+    assert_eq!(p2.pages.len(), 2);
+    assert_eq!(p2.pages[0].section_key, "main");
+    assert_eq!(p2.pages[1].section_key, "details/skills");
+
+    // Re-clipping skills replaces details/skills in place rather than duplicating it.
+    let (p3, updated) = store
+        .upsert_clipped_profile(
+            "linkedin",
+            "LinkedIn · Skills",
+            "https://www.linkedin.com/in/jane-doe",
+            ClippedPage {
+                section_key: "details/skills".into(),
+                url: "https://www.linkedin.com/in/jane-doe/details/skills/".into(),
+                title: "Skills | Jane Doe | LinkedIn".into(),
+                text: "Rust\nTypeScript\nCompTIA Security+\nLinux".into(),
+                truncations: vec![],
+                captured_at: String::new(),
+            },
+        )
+        .unwrap();
+    assert!(updated);
+    assert_eq!(p3.pages.len(), 2);
+    assert!(p3.pages[1].text.contains("Linux"));
+
+    // Separate profile gets its own row and sorts newest first.
+    let (gh, updated) = store
+        .upsert_clipped_profile(
+            "github",
+            "GitHub · janedoe",
+            "https://github.com/janedoe",
+            ClippedPage {
+                section_key: "main".into(),
+                url: "https://github.com/janedoe".into(),
+                title: "janedoe (Jane Doe)".into(),
+                text: "Systems and security developer".into(),
+                truncations: vec![],
+                captured_at: String::new(),
+            },
+        )
+        .unwrap();
+    assert!(!updated);
+    let listed = store.clipped_profiles().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, gh.id);
+    assert_eq!(listed[1].id, p1.id);
+
+    assert!(store.delete_clipped_profile(&p1.id).unwrap());
+    assert!(store.clipped_profile(&p1.id).unwrap().is_none());
+    assert_eq!(store.clipped_profiles().unwrap().len(), 1);
+}
+
+#[test]
+fn migrates_from_retired_v21_dev_store() {
+    let dir = std::env::temp_dir().join(format!("gliide-v21-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gliide.sqlite");
+
+    // Start fresh at latest, then simulate a dev DB left at v21 with old prototype tables.
+    drop(Store::open(&path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE clipped_profiles;
+             CREATE TABLE linkedin_profiles (id TEXT PRIMARY KEY);
+             CREATE TABLE profile_audits (cache_key TEXT PRIMARY KEY);
+             CREATE TABLE profile_fix_states (fix_key TEXT PRIMARY KEY);
+             PRAGMA user_version = 21;",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert!(store.clipped_profiles().unwrap().is_empty());
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 22);
+    let old_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='linkedin_profiles'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_exists, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

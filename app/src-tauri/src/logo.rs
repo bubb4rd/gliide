@@ -1,9 +1,10 @@
 //! Company logos (ARCHITECTURE.md §7, Company logos), stored under the company's key and served to the UI at
-//! `logo://localhost/<key>`: the ones you set (an image file, or the clipboard's), and for the companies the feed
-//! shows, ones fetched from freehire, else from the company's own site. Kept as the company publishes it: SVG as is,
-//! any other image scaled down to fit [`SIDE`] (never cropped, padded or recolored) and stored as PNG.
+//! `logo://localhost/<key>`: the ones you set (an image file, or the clipboard's), synced from GitHub, or fetched
+//! automatically from first-party sources (browser-clip logo URL, employer website icon) and freehire's logo service.
+//! Kept as the company publishes it: SVG as is, any other image scaled down to fit [`SIDE`] (never cropped, padded or
+//! recolored) and stored as PNG.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,15 +13,17 @@ use chrono::{DateTime, TimeDelta, Utc};
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageFormat, ImageReader, Rgba32FImage};
 use percent_encoding::percent_decode_str;
-use resume_ingest::logos::{MAX_LOGO_BYTES, company_website, freehire_logo_url, icon_links};
+use resume_ingest::logos::{
+    MAX_LOGO_BYTES, company_website, employer_homepages, freehire_logo_url, icon_links,
+    is_allowed_logo_url, is_board_url,
+};
 use resume_ingest::{Fetcher, HttpFetcher};
-use resume_store::{LogoFound, LogoLookup, LogoSource as Stored};
+use resume_store::{LogoFound, LogoLookup, LogoSource as Stored, company_key};
 use tauri::http::{Response, StatusCode, header};
 
 use crate::dto::{LogoRow, LogoSource};
 use crate::error::{AppError, Result};
-use crate::export::slug;
-use crate::state::{App, lock};
+use crate::state::{App, Event, lock};
 
 /// The URI scheme the UI loads logos from.
 pub const SCHEME: &str = "logo";
@@ -37,9 +40,10 @@ const RETRY_NONE_DAYS: i64 = 14;
 /// A fetched raster image shorter than this on its longer side isn't a logo (a 16px favicon).
 const MIN_SIDE: u32 = 32;
 
-/// The company's key: its name through [`slug`], so `Northwind Traders, Inc.` and `northwind traders inc` share a logo.
+/// The company's key: lowercase with runs of non-alphanumeric chars collapsed to `_`, so `Northwind Traders, Inc.`
+/// and `northwind traders inc` share a logo across the local store and GitHub sync.
 pub fn key(company: &str) -> String {
-    slug(company)
+    company_key(company)
 }
 
 /// Every company with a logo: yours or fetched.
@@ -75,12 +79,14 @@ pub fn remove_logo(app: &App, company: &str) -> Result<()> {
 
 // ── Fetched logos ──
 
-/// A company the feed shows, as its rows name it.
+/// A company shown in the app (feed, saved postings, or applications), as its rows name it.
 struct Company {
     key: String,
     name: String,
-    /// freehire's company, for its website.
+    /// freehire's company slug, for its website fallback.
     slug: Option<String>,
+    /// First-party employer URL (non-board host), for direct site icon discovery.
+    site_url: Option<String>,
 }
 
 /// A logo as stored: its bytes and media type.
@@ -119,12 +125,38 @@ impl Drop for Fetching {
     }
 }
 
-/// Fetches logos for the companies the feed shows, one at a time: freehire's logo for the name, else the company's
-/// own site's icon (its website from freehire's company page). A logo you set is never replaced. Each lookup is
-/// recorded: a company is looked up again after 90 days (14 when nothing was found), and never after you removed
-/// its fetched logo. Every logo stored sends the `feed` event. One run at a time: started while one runs, that run
-/// goes once more. Failing to reach freehire ends the run quietly; the next pull or check starts another. Postings
-/// you paste are never looked up: no third party learns which companies you look at.
+/// Maximum number of deferred browser-clip `logo_url` hints kept in memory while waiting for Extract.
+const MAX_PENDING_HINTS: usize = 128;
+
+/// Remembers a browser-clipped `logo_url` hint for `posting_id` when the company name isn't known yet (e.g. LinkedIn
+/// clips before Extract runs). Ignores non-http(s) or board/UI-chrome URLs.
+pub fn remember_url(app: &App, posting_id: &str, logo_url: String) {
+    if !is_allowed_logo_url(&logo_url) {
+        return;
+    }
+    let mut hints = lock(&app.pending_logo_urls);
+    if hints.len() >= MAX_PENDING_HINTS && !hints.contains_key(posting_id) {
+        hints.clear();
+    }
+    hints.insert(posting_id.to_owned(), logo_url);
+}
+
+/// Takes any remembered `logo_url` hint for `posting_id` once Extract discovers the company name.
+pub fn take_remembered_url(app: &App, posting_id: &str) -> Option<String> {
+    lock(&app.pending_logo_urls).remove(posting_id)
+}
+
+/// Drops any remembered `logo_url` hint when a posting is deleted.
+pub fn forget_url(app: &App, posting_id: &str) {
+    lock(&app.pending_logo_urls).remove(posting_id);
+}
+
+/// Fetches logos for companies shown in the feed, saved postings, and applications, one at a time: first-party site
+/// icon from a non-board employer link, else freehire's logo for the name, else the company's own site icon via
+/// freehire's company slug. A logo you set is never replaced. Each lookup is recorded: a company is looked up again
+/// after 90 days (14 when nothing was found), and never after you removed its fetched logo. Every logo stored emits
+/// the `logos` event. One run at a time: started while one runs, that run goes once more. If freehire is unreachable,
+/// companies with first-party site URLs still proceed while companies needing freehire stay unrecorded to retry later.
 pub async fn fetch_logos(app: Arc<App>) {
     {
         let mut run = lock(&app.feed);
@@ -136,42 +168,138 @@ pub async fn fetch_logos(app: Arc<App>) {
     }
     let mut fetching = Fetching(Some(Arc::clone(&app)));
     let fetcher = HttpFetcher::new();
+    let mut freehire_down = false;
     loop {
         let Ok(companies) = due(&app) else {
             return;
         };
         for company in &companies {
-            match fetch_one(&app, &fetcher, company).await {
-                Ok(true) => crate::feed::changed(&app),
+            if freehire_down && company.site_url.is_none() {
+                continue;
+            }
+            match fetch_one(&app, &fetcher, company, &mut freehire_down).await {
+                Ok(true) => (app.emit)(Event::Logos),
                 Ok(false) => {}
                 Err(Stop) => return,
             }
         }
-        if fetching.end() {
+        if freehire_down || fetching.end() {
             return;
         }
     }
 }
 
-/// The companies the feed shows that are due a lookup, once each: not yours, and not looked up recently.
+/// Fetches a direct first-party `logo_url` hint for `company` (e.g. from the browser helper extension). Never
+/// overwrites a user-set logo, a logo the user explicitly removed, or a fresh fetched logo. If the hint isn't usable
+/// or fails to decode, falls back to [`fetch_logos`] so the company can still resolve from its site icon or freehire.
+pub async fn fetch_from_url(app: Arc<App>, company: String, logo_url: String) {
+    let k = key(&company);
+    if k.is_empty() || k == "unnamed_company" {
+        return;
+    }
+    if !is_allowed_logo_url(&logo_url) {
+        fetch_logos(app).await;
+        return;
+    }
+    let now = Utc::now();
+    let skip = {
+        let store = lock(&app.store);
+        let existing = store.logo(&k).ok().flatten();
+        let yours = existing.as_ref().is_some_and(|l| l.source == Stored::Yours);
+        let lookup = store.logo_lookup(&k).ok().flatten();
+        let removed = lookup.as_ref().is_some_and(|l| l.found == LogoFound::Removed);
+        let already_fresh = existing.is_some() && lookup.as_ref().is_some_and(|l| fresh(l, now));
+        yours || removed || already_fresh
+    };
+    if skip {
+        return;
+    }
+    let fetcher = HttpFetcher::new();
+    if let Ok(Some((bytes, _))) = fetcher.get_image(&logo_url, MAX_LOGO_BYTES).await
+        && let Some((encoded, media_type)) = as_logo(bytes).await
+    {
+        let stored = {
+            let store = lock(&app.store);
+            let ok = store
+                .put_fetched_logo(&k, &encoded, media_type, Stored::Site)
+                .unwrap_or(false);
+            if ok {
+                let _ = store.put_logo_lookup(&k, LogoFound::Site);
+            }
+            ok
+        };
+        if stored {
+            (app.emit)(Event::Logos);
+            return;
+        }
+    }
+    fetch_logos(app).await;
+}
+
+/// Every company shown in the app (saved postings, applications, and feed) that is due a lookup, once each: not yours,
+/// and not looked up recently.
 fn due(app: &App) -> Result<Vec<Company>> {
     let mut companies: Vec<Company> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    for (name, slug) in crate::feed::shown_companies(app)? {
+    let mut add = |name: String, slug: Option<String>, site_url: Option<String>| {
+        let name = name.trim().to_owned();
         let key = key(&name);
-        if key.is_empty() {
-            continue;
+        if key.is_empty() || key == "unnamed_company" {
+            return;
         }
+        let site_url = site_url.filter(|u| !is_board_url(u));
         if let Some(&i) = at.get(&key) {
             let known = &mut companies[i];
             if known.slug.is_none() {
                 known.slug = slug;
             }
-            continue;
+            if known.site_url.is_none() {
+                known.site_url = site_url;
+            }
+            return;
         }
         at.insert(key.clone(), companies.len());
-        companies.push(Company { key, name, slug });
+        companies.push(Company {
+            key,
+            name,
+            slug,
+            site_url,
+        });
+    };
+
+    // 1. Saved applications and opened postings first (highest visibility across Overview, Sidebar, Applications).
+    {
+        let store = lock(&app.store);
+        let apps = store.applications()?;
+        let referenced_postings: HashSet<String> = apps
+            .iter()
+            .filter_map(|a| a.posting_id.clone())
+            .collect();
+        for a in apps {
+            add(a.company, None, a.url);
+        }
+        let unopened_feed = store.feed_unopened_postings()?;
+        for row in store.postings()? {
+            if unopened_feed.contains(&row.id) && !referenced_postings.contains(&row.id) {
+                continue;
+            }
+            let req_company = store
+                .latest_requirements(&row.id)?
+                .map(|r| r.company)
+                .filter(|c| !c.trim().is_empty());
+            let company = req_company
+                .or_else(|| row.posting.company.clone())
+                .unwrap_or_default();
+            let site_url = row.link().map(str::to_owned);
+            add(company, None, site_url);
+        }
     }
+
+    // 2. Active feed companies (with their freehire company slug for website fallback).
+    for (name, slug) in crate::feed::shown_companies(app)? {
+        add(name, slug, None);
+    }
+
     let now = Utc::now();
     let store = lock(&app.store);
     let mut due = Vec::new();
@@ -203,14 +331,41 @@ async fn fetch_one(
     app: &App,
     fetcher: &HttpFetcher,
     c: &Company,
+    freehire_down: &mut bool,
 ) -> std::result::Result<bool, Stop> {
-    let mut found = freehire_logo(fetcher, &c.name)
-        .await?
-        .map(|logo| (logo, Stored::Freehire));
+    // 1. First-party employer homepage icon when we already have a non-board URL (no third-party lookup).
+    let mut found: Option<(Image, Stored)> = match &c.site_url {
+        Some(url) => site_logo_from_url(fetcher, url)
+            .await
+            .map(|logo| (logo, Stored::Site)),
+        None => None,
+    };
+    // 2. Freehire's logo cache by company name (skipped when freehire already failed in this run).
+    if found.is_none() && !*freehire_down {
+        match freehire_logo(fetcher, &c.name).await {
+            Ok(logo) => found = logo.map(|logo| (logo, Stored::Freehire)),
+            Err(Stop) => {
+                *freehire_down = true;
+                // Don't cache `Nothing` when freehire couldn't be reached so the next run retries.
+                return Ok(false);
+            }
+        }
+    }
+    // 3. Freehire's company website -> homepage icon fallback.
     if found.is_none()
+        && !*freehire_down
         && let Some(slug) = &c.slug
     {
-        found = site_logo(fetcher, slug).await?.map(|logo| (logo, Stored::Site));
+        match site_logo(fetcher, slug).await {
+            Ok(logo) => found = logo.map(|logo| (logo, Stored::Site)),
+            Err(Stop) => {
+                *freehire_down = true;
+                return Ok(false);
+            }
+        }
+    }
+    if found.is_none() && *freehire_down {
+        return Ok(false);
     }
     let store = lock(&app.store);
     let (stored, lookup) = match &found {
@@ -245,25 +400,41 @@ async fn freehire_logo(
     }
 }
 
+/// The first valid icon found on any homepage candidate derived from an employer's own URL (`https://careers.acme.com`
+/// -> tries `https://careers.acme.com/` then `https://acme.com/`). Network errors on an individual site never stop the
+/// rest of the batch.
+async fn site_logo_from_url(fetcher: &HttpFetcher, url: &str) -> Option<Image> {
+    for homepage in employer_homepages(url) {
+        if let Some(logo) = icons_from_homepage(fetcher, &homepage).await {
+            return Some(logo);
+        }
+    }
+    None
+}
+
+async fn icons_from_homepage(fetcher: &HttpFetcher, website: &str) -> Option<Image> {
+    let (html, page) = match fetcher.get(website).await {
+        Ok(r) if (200..300).contains(&r.status) => (r.body, r.url),
+        Ok(r) => (String::new(), r.url),
+        Err(_) => return None,
+    };
+    for url in icon_links(&html, &page) {
+        if let Ok(Some((bytes, _))) = fetcher.get_image(&url, MAX_LOGO_BYTES).await
+            && let Some(logo) = as_logo(bytes).await
+        {
+            return Some(logo);
+        }
+    }
+    None
+}
+
 /// The first of the company's own site's icons that is a logo. Only freehire's failures stop the run: a site that
 /// doesn't answer just has no icon found.
 async fn site_logo(fetcher: &HttpFetcher, slug: &str) -> std::result::Result<Option<Image>, Stop> {
     let Some(website) = company_website(fetcher, slug).await.map_err(|_| Stop)? else {
         return Ok(None);
     };
-    let (html, page) = match fetcher.get(&website).await {
-        Ok(r) if (200..300).contains(&r.status) => (r.body, r.url),
-        Ok(r) => (String::new(), r.url),
-        Err(_) => return Ok(None),
-    };
-    for url in icon_links(&html, &page) {
-        if let Ok(Some((bytes, _))) = fetcher.get_image(&url, MAX_LOGO_BYTES).await
-            && let Some(logo) = as_logo(bytes).await
-        {
-            return Ok(Some(logo));
-        }
-    }
-    Ok(None)
+    Ok(icons_from_homepage(fetcher, &website).await)
 }
 
 /// A fetched image as stored, when it's a logo: SVG as is; a raster at least [`MIN_SIDE`] on its longer side, fit
@@ -448,5 +619,109 @@ mod tests {
         assert_eq!(encode(svg.clone()).unwrap(), (svg, "image/svg+xml"));
         assert!(encode(b"<html><body><svg/></body></html>".to_vec()).is_err());
         assert!(encode(b"%PDF-1.7".to_vec()).is_err());
+    }
+
+    #[test]
+    fn due_covers_saved_postings_and_applications_and_skips_yours_fresh_and_removed() {
+        use resume_core::{Method, Posting};
+        use resume_store::{AppStatus, Application, Store};
+
+        let store = Store::open_in_memory().unwrap();
+        // Synced / saved application with a non-board employer link -> due with site_url.
+        store
+            .put_application(&Application {
+                id: "app-1".into(),
+                posting_id: None,
+                analysis_id: None,
+                date: "2026-12-01".into(),
+                company: "Stripe".into(),
+                role: "Engineer".into(),
+                url: Some("https://stripe.com/jobs/1".into()),
+                status: AppStatus::Applied,
+                now: None,
+                projected: None,
+                on_file: None,
+                resume_path: None,
+                cover_path: None,
+                notes: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        // Saved posting on a job board -> due without site_url (boards are filtered out).
+        let posting = Posting::new(
+            Method::Greenhouse,
+            Some("https://boards.greenhouse.io/acme/jobs/1".into()),
+            Some("https://boards.greenhouse.io/acme/jobs/1".into()),
+            Some("SWE".into()),
+            Some("Acme".into()),
+            None,
+            "Build Rust services at Acme.".into(),
+        );
+        store.put_posting(&posting).unwrap();
+
+        // User-uploaded logo -> skipped.
+        store
+            .put_application(&Application {
+                id: "app-2".into(),
+                posting_id: None,
+                analysis_id: None,
+                date: "2026-12-01".into(),
+                company: "CustomCo".into(),
+                role: "Engineer".into(),
+                url: None,
+                status: AppStatus::Saved,
+                now: None,
+                projected: None,
+                on_file: None,
+                resume_path: None,
+                cover_path: None,
+                notes: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        store.put_logo("customco", b"<svg/>", "image/svg+xml").unwrap();
+
+        // Removed fetched logo -> skipped permanently.
+        store
+            .put_application(&Application {
+                id: "app-3".into(),
+                posting_id: None,
+                analysis_id: None,
+                date: "2026-12-01".into(),
+                company: "BadCo".into(),
+                role: "Engineer".into(),
+                url: None,
+                status: AppStatus::Saved,
+                now: None,
+                projected: None,
+                on_file: None,
+                resume_path: None,
+                cover_path: None,
+                notes: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        store.put_logo_lookup("badco", LogoFound::Removed).unwrap();
+
+        let app = App::new(store, Box::new(|_| {})).unwrap();
+        let list = due(&app).unwrap();
+        let keys: Vec<&str> = list.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["stripe", "acme"]);
+        assert_eq!(list[0].site_url.as_deref(), Some("https://stripe.com/jobs/1"));
+        assert_eq!(list[1].site_url, None);
+
+        // Remembered browser-clip logo hints filter board hosts and consume once taken.
+        remember_url(&app, "p1", "https://boards.greenhouse.io/logo.png".into());
+        assert_eq!(take_remembered_url(&app, "p1"), None);
+        remember_url(
+            &app,
+            "p1",
+            "https://media.licdn.com/dms/image/company-logo_200_200/0".into(),
+        );
+        assert_eq!(
+            take_remembered_url(&app, "p1").as_deref(),
+            Some("https://media.licdn.com/dms/image/company-logo_200_200/0")
+        );
+        assert_eq!(take_remembered_url(&app, "p1"), None);
     }
 }

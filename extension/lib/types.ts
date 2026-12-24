@@ -8,8 +8,11 @@ export const TOKEN_HEADER_NAME = "X-Gliide-Token";
 
 export const MIN_SELECTION_CHARS = 80;
 export const MIN_USABLE_CHARS = 80;
+export const MIN_PROFILE_CHARS = 40;
 export const MAX_HTML_BYTES = 512 * 1024;
 export const MAX_TEXT_BYTES = 128 * 1024;
+
+export type ClipTarget = "job" | "profile";
 
 export interface HealthResponse {
   app: "gliide";
@@ -53,7 +56,33 @@ export interface ClipErrorResponse {
 
 export type ClipResponse = ClipSuccessResponse | ClipErrorResponse;
 
-export type CaptureSourceKind = "selection" | "json-ld" | "page";
+export interface ProfileClipPayload {
+  url: string;
+  canonicalUrl: string | null;
+  pageTitle: string | null;
+  platform: string | null;
+  sectionKey: string;
+  profileName: string | null;
+  selectedText: string | null;
+  text: string | null;
+  truncations: string[];
+  focusWindow: boolean;
+}
+
+export interface ProfileClipSuccessResponse {
+  ok: true;
+  profileId: string;
+  label: string;
+  platform: string;
+  sectionKey: string;
+  pageCount: number;
+  updated: boolean;
+  truncations: string[];
+}
+
+export type ProfileClipResponse = ProfileClipSuccessResponse | ClipErrorResponse;
+
+export type CaptureSourceKind = "selection" | "json-ld" | "page" | "raw";
 
 export interface CapturePreview {
   title: string | null;
@@ -64,9 +93,23 @@ export interface CapturePreview {
   copyText: string;
 }
 
+export interface ProfileCapturePreview {
+  label: string;
+  platform: string;
+  sectionKey: string;
+  hostname: string;
+  charCount: number;
+  sourceKind: "selection" | "page";
+  truncations: string[];
+  copyText: string;
+}
+
 export interface ExtractedCapture {
+  suggestedTarget: ClipTarget;
   payload: ClipPayload;
   preview: CapturePreview;
+  profilePayload: ProfileClipPayload;
+  profilePreview: ProfileCapturePreview;
 }
 
 export interface ExtensionSettings {
@@ -101,9 +144,19 @@ export type SendClipResult =
       code?: "permission-required" | "disconnected" | "auth-required" | "server-error";
     };
 
+export type SendProfileClipResult =
+  | ProfileClipSuccessResponse
+  | {
+      ok: false;
+      error: string;
+      status?: number;
+      code?: "permission-required" | "disconnected" | "auth-required" | "server-error";
+    };
+
 export type BackgroundRequest =
   | { type: "HEALTH" }
   | { type: "CLIP"; payload: ClipPayload }
+  | { type: "CLIP_PROFILE"; payload: ProfileClipPayload }
   | {
       type: "TEST_CONNECTION";
       customPort?: number | null;

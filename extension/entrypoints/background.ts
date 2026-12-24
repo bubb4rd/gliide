@@ -1,7 +1,8 @@
 import { browser } from "wxt/browser";
-import { checkHealth, sendClip } from "../lib/bridge";
+import { checkHealth, sendClip, sendProfileClip } from "../lib/bridge";
 import { extractJobFromPage, isRestrictedUrl } from "../lib/extract";
 import {
+  MIN_PROFILE_CHARS,
   MIN_USABLE_CHARS,
   type BackgroundRequest,
   type ExtractedCapture,
@@ -81,25 +82,33 @@ async function handleQuickClipCommand(): Promise<void> {
       func: extractJobFromPage,
     });
     const capture = injected[0]?.result as ExtractedCapture | undefined;
-    if (!capture || capture.preview.charCount < MIN_USABLE_CHARS) {
+    const isProfile = capture?.suggestedTarget === "profile";
+    const usableChars = isProfile
+      ? (capture?.profilePreview.charCount ?? 0)
+      : (capture?.preview.charCount ?? 0);
+    const minChars = isProfile ? MIN_PROFILE_CHARS : MIN_USABLE_CHARS;
+    if (!capture || usableChars < minChars) {
       await flashBadge(tabId, "!", BADGE_WARN);
       return;
     }
 
-    const result = await sendClip(capture.payload);
+    const result = isProfile
+      ? await sendProfileClip(capture.profilePayload)
+      : await sendClip(capture.payload);
     if (result.ok) {
       await flashBadge(tabId, "✓", BADGE_GAIN);
       return;
     }
 
+    const copyText = isProfile ? capture.profilePreview.copyText : capture.preview.copyText;
     if (
       (result.code === "disconnected" || result.code === "permission-required") &&
-      capture.preview.copyText
+      copyText
     ) {
       const copied = await browser.scripting.executeScript({
         target: { tabId },
         func: writeTextInPage,
-        args: [capture.preview.copyText],
+        args: [copyText],
       });
       if (copied[0]?.result === true) {
         await flashBadge(tabId, "CP", BADGE_ACCENT);
@@ -116,7 +125,12 @@ async function handleQuickClipCommand(): Promise<void> {
 function isBackgroundRequest(value: unknown): value is BackgroundRequest {
   if (!value || typeof value !== "object") return false;
   const type = (value as { type?: unknown }).type;
-  return type === "HEALTH" || type === "CLIP" || type === "TEST_CONNECTION";
+  return (
+    type === "HEALTH" ||
+    type === "CLIP" ||
+    type === "CLIP_PROFILE" ||
+    type === "TEST_CONNECTION"
+  );
 }
 
 export default defineBackground(() => {
@@ -135,6 +149,11 @@ export default defineBackground(() => {
           }
           case "CLIP": {
             const result = await sendClip(message.payload);
+            sendResponse(result);
+            break;
+          }
+          case "CLIP_PROFILE": {
+            const result = await sendProfileClip(message.payload);
             sendResponse(result);
             break;
           }

@@ -98,6 +98,30 @@ pub struct HomeAttachedPdf {
     pub text: String,
 }
 
+/// One captured page of a remembered external profile (e.g. `"main"` or `"details/skills"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeProfilePageSummary {
+    pub section_key: String,
+    pub url: String,
+    pub title: String,
+    pub captured_at: String,
+    pub truncations: Vec<String>,
+    /// Full captured text when expanded for profile coaching; `None` when summarized.
+    pub text: Option<String>,
+    pub char_count: usize,
+}
+
+/// A remembered external profile (LinkedIn, GitHub, portfolio, etc.) clipped via the browser extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeProfileSummary {
+    pub id: String,
+    pub platform: String,
+    pub label: String,
+    pub canonical_url: String,
+    pub captured_at: String,
+    pub pages: Vec<HomeProfilePageSummary>,
+}
+
 /// Full input context packed for one Home agent turn.
 #[derive(Clone, Copy, Debug)]
 pub struct HomeInput<'a> {
@@ -108,6 +132,7 @@ pub struct HomeInput<'a> {
     pub templates: &'a [HomeTemplateSummary],
     pub top_gaps: &'a [HomeGapSummary],
     pub attached_pdfs: &'a [HomeAttachedPdf],
+    pub profiles: &'a [HomeProfileSummary],
     pub applications: &'a [HomeAppSummary],
     pub stories: &'a [HomeStorySummary],
     pub history: &'a [HomeTurnSummary],
@@ -215,6 +240,47 @@ pub fn input(i: &HomeInput<'_>) -> String {
         }
         s.push_str("</attached_pdfs>\n");
     }
+
+    s.push_str("<profiles>\n");
+    if i.profiles.is_empty() {
+        s.push_str("none (no external profiles clipped yet)\n");
+    } else {
+        for p in i.profiles {
+            let page_keys: Vec<&str> = p.pages.iter().map(|pg| pg.section_key.as_str()).collect();
+            let _ = writeln!(
+                s,
+                "[{}] {} | platform={} | url={} | captured_at={} | pages={}",
+                p.id,
+                p.label,
+                p.platform,
+                p.canonical_url,
+                p.captured_at,
+                page_keys.join(", ")
+            );
+            for pg in &p.pages {
+                if !pg.truncations.is_empty() {
+                    for tr in &pg.truncations {
+                        let _ = writeln!(s, "  TRUNCATED ON PAGE ({}): {tr}", pg.section_key);
+                    }
+                }
+                if let Some(text) = pg.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let _ = writeln!(
+                        s,
+                        "  ### [{}] {} (captured_at={}, url={})",
+                        pg.section_key, pg.title, pg.captured_at, pg.url
+                    );
+                    let _ = writeln!(s, "{}", text.trim());
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "  page [{}]: {} ({} chars, captured_at={} — omitted unless asked about this profile)",
+                        pg.section_key, pg.title, pg.char_count, pg.captured_at
+                    );
+                }
+            }
+        }
+    }
+    s.push_str("</profiles>\n");
 
     s.push_str("<applications>\n");
     if i.applications.is_empty() {
@@ -466,6 +532,8 @@ pub enum HomeActionKind {
     RoundSave,
     #[serde(rename = "story.save")]
     StorySave,
+    #[serde(rename = "profile.suggest")]
+    ProfileSuggest,
     #[serde(rename = "ui.navigate")]
     UiNavigate,
 }
@@ -737,6 +805,22 @@ mod tests {
                 file_name: "engine_noc_resume.pdf".into(),
                 text: "Jane Q. Doe\nSKILLS\nLanguages: Rust".into(),
             }],
+            profiles: &[HomeProfileSummary {
+                id: "prof-1".into(),
+                platform: "linkedin".into(),
+                label: "LinkedIn · Jane Doe".into(),
+                canonical_url: "https://www.linkedin.com/in/jane-doe".into(),
+                captured_at: "2026-12-23T18:00:00Z".into(),
+                pages: vec![HomeProfilePageSummary {
+                    section_key: "main".into(),
+                    url: "https://www.linkedin.com/in/jane-doe/".into(),
+                    title: "Jane Doe | LinkedIn".into(),
+                    captured_at: "2026-12-23T18:00:00Z".into(),
+                    truncations: vec!["Show all 24 skills".into()],
+                    text: Some("Jane Doe\nSoftware Engineer".into()),
+                    char_count: 26,
+                }],
+            }],
             applications: &apps,
             stories: &stories,
             history: &history,
@@ -754,6 +838,9 @@ mod tests {
             "CompTIA Security+ (certification, missing on masters in 4 postings)",
             "<attached_pdfs>",
             "### engine_noc_resume.pdf",
+            "<profiles>",
+            "[prof-1] LinkedIn · Jane Doe | platform=linkedin",
+            "TRUNCATED ON PAGE (main): Show all 24 skills",
             "[app-1] Stripe | Software Engineer | interviewing | next: technical 2026-12-16",
             "[story-1] Zero-downtime migration | entry=acme | themes=scale",
             "user: List my resumes",
@@ -783,6 +870,7 @@ mod tests {
             templates: &[],
             top_gaps: &[],
             attached_pdfs: &[],
+            profiles: &[],
             applications: &[],
             stories: &[],
             history: &[],

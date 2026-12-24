@@ -75,6 +75,8 @@ pub fn run() {
                     Event::Feed(s) => handle.emit("feed", s),
                     Event::Benchmark(s) => handle.emit("benchmark", s),
                     Event::Clip(j) => handle.emit("clip", j),
+                    Event::ProfileClip(p) => handle.emit("profile-clip", p),
+                    Event::Logos => handle.emit("logos", ()),
                 };
             });
             let state = match App::open(&dir, emit) {
@@ -84,6 +86,7 @@ pub fn run() {
             let warm = Arc::clone(&state);
             std::thread::spawn(move || warm.warm());
             tauri::async_runtime::spawn(feed::schedule(Arc::clone(&state)));
+            tauri::async_runtime::spawn(logo::fetch_logos(Arc::clone(&state)));
             let bridge = Arc::new(clip::ClipBridge::new(app.package_info().version.to_string()));
             let bridge_boot = Arc::clone(&bridge);
             let bridge_app = Arc::clone(&state);
@@ -146,6 +149,8 @@ pub fn run() {
             commands::home_reject,
             commands::home_tweak,
             commands::home_undo,
+            commands::home_profiles,
+            commands::home_delete_profile,
             commands::folder,
             commands::folder_pdf,
             commands::jobs,

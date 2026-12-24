@@ -1002,6 +1002,7 @@ pub(crate) fn is_synced_path(path: &str) -> bool {
         || path.starts_with("applications/")
         || path.starts_with("postings/")
         || path.starts_with("analyses/")
+        || path.starts_with("logos/")
         || path.starts_with("practice/")
         || path.starts_with("digs/")
         || path.starts_with("revisions/")

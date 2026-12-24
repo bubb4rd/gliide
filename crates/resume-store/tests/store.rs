@@ -266,6 +266,12 @@ fn requirements_by_key_and_model() {
         Some(req.clone())
     );
     assert!(f.store.requirements("k", "opus").unwrap().is_none());
+    // Cross-model reuse by exact `extract_key` finds it regardless of active model.
+    assert_eq!(
+        f.store.requirements_for_key("k").unwrap(),
+        Some(req.clone())
+    );
+    assert!(f.store.requirements_for_key("missing").unwrap().is_none());
 
     let mut newer = req.clone();
     newer.role = "Platform Engineer".into();
@@ -290,6 +296,37 @@ fn analyses_by_key_and_model() {
     assert_eq!(found, a);
     assert!(f.store.analysis("key-1", "opus").unwrap().is_none());
     assert!(f.store.analysis("key-2", "sonnet").unwrap().is_none());
+    // Cross-model lookup by exact `suggest_key` and by exact `(posting, bank_rev, master_id, master_rev, mode)`.
+    assert_eq!(
+        f.store.analysis_for_key("key-1").unwrap().unwrap().id,
+        a.id
+    );
+    assert_eq!(
+        f.store
+            .analysis_for_revs(
+                &f.posting_id,
+                &f.bank_rev,
+                &f.master_id,
+                &f.master_rev,
+                Mode::MasterOnly,
+            )
+            .unwrap()
+            .unwrap()
+            .id,
+        a.id
+    );
+    assert!(
+        f.store
+            .analysis_for_revs(
+                &f.posting_id,
+                &f.bank_rev,
+                &f.master_id,
+                &f.master_rev,
+                Mode::BankAware,
+            )
+            .unwrap()
+            .is_none()
+    );
 
     // A fresh re-run under the same key is a second analysis; the lookup returns the newest.
     let mut rerun = s.clone();
@@ -743,7 +780,7 @@ fn migrating_to_covers_keeps_the_data() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -751,6 +788,12 @@ fn migrating_to_covers_keeps_the_data() {
 /// leaves the others.
 #[test]
 fn logos_replace_and_remove() {
+    assert_eq!(
+        resume_store::company_key("Northwind Traders, Inc."),
+        "northwind_traders_inc"
+    );
+    assert_eq!(resume_store::company_key("  AT&T  "), "at_t");
+    assert_eq!(resume_store::company_key("   "), "");
     let store = Store::open_in_memory().unwrap();
     assert_eq!(store.logo("acme").unwrap(), None);
     let first = store.put_logo("acme", b"<svg/>", "image/svg+xml").unwrap();
@@ -1128,7 +1171,7 @@ fn migrating_to_rounds_keeps_the_applications() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1264,7 +1307,7 @@ fn migrating_to_practice_keeps_the_rounds() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1442,7 +1485,7 @@ fn migrating_to_stories_keeps_the_practice() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1677,7 +1720,7 @@ fn migrating_to_debriefs_keeps_the_rounds() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1868,7 +1911,7 @@ fn migrating_to_latency_keeps_the_usage() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1988,7 +2031,7 @@ fn migrating_to_bench_keeps_the_analyses() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2029,12 +2072,12 @@ fn migrating_to_sent_template_names_classic_serif_for_resumes_sent_before() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Back from version 20 to 18: chat threads/turns and live interviews' tables and the practice row's run gone.
-const BEFORE_LIVE: &str = "DROP TABLE chat_turns; DROP TABLE chat_threads;
+const BEFORE_LIVE: &str = "DROP TABLE IF EXISTS clipped_profiles; DROP TABLE chat_turns; DROP TABLE chat_threads;
      DROP INDEX practice_live; ALTER TABLE practice DROP COLUMN live_id;
      DROP TABLE live_turns; DROP TABLE live_runs;";
 
@@ -2067,7 +2110,7 @@ fn migrating_to_live_keeps_the_practice() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

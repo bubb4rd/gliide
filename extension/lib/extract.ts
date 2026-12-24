@@ -2,7 +2,9 @@ import type {
   CaptureSourceKind,
   ClipMeta,
   ClipPayload,
+  ClipTarget,
   ExtractedCapture,
+  ProfileClipPayload,
 } from "./types";
 
 const RESTRICTED_HOSTS = [
@@ -513,7 +515,7 @@ export function extractJobFromPage(): ExtractedCapture {
     );
   }
 
-  const genericSelectors = [
+  const detailSelectors = [
     '[data-automation-id="jobPostingPage"]',
     '[data-automation-id="jobPostingDescription"]',
     '[data-testid="job-description"]',
@@ -521,12 +523,10 @@ export function extractJobFromPage(): ExtractedCapture {
     "#jobDescriptionText",
     "#job-details",
     ".posting-page",
-    "main",
-    '[role="main"]',
-    "article",
   ];
 
-  const orderedSelectors = [...siteSelectors, ...genericSelectors];
+  const fallbackSelectors = ["main", '[role="main"]', "article"];
+  const orderedSelectors = [...siteSelectors, ...detailSelectors, ...fallbackSelectors];
 
   function cleanClone(el: Element): { html: string; text: string } {
     const clone = el.cloneNode(true) as Element;
@@ -677,7 +677,12 @@ export function extractJobFromPage(): ExtractedCapture {
         ? `${headerLines.join("\n")}\n\n${jsonLdDescriptionText}`
         : jsonLdDescriptionText;
   } else {
-    sourceKind = "page";
+    // Generic containers can include unrelated listings. Offer an editable
+    // draft rather than assuming the text is a single job description.
+    const specific = [...siteSelectors, ...detailSelectors].some(
+      (selector) => !fallbackSelectors.includes(selector) && chosenEl?.matches(selector),
+    );
+    sourceKind = specific ? "page" : "raw";
     const body = mainText ?? "";
     if (body) {
       const headSample = body.slice(0, 260).toLowerCase();
@@ -710,7 +715,259 @@ export function extractJobFromPage(): ExtractedCapture {
     focusWindow: true,
   };
 
+  // 6. Profile / social bio detection & completeness-aware extraction
+  const GITHUB_RESERVED = new Set([
+    "about",
+    "account",
+    "collections",
+    "contact",
+    "customer-stories",
+    "enterprise",
+    "events",
+    "explore",
+    "features",
+    "issues",
+    "join",
+    "login",
+    "marketplace",
+    "new",
+    "notifications",
+    "organizations",
+    "orgs",
+    "pricing",
+    "pulls",
+    "search",
+    "security",
+    "sessions",
+    "settings",
+    "signup",
+    "sponsors",
+    "team",
+    "topics",
+    "trending",
+  ]);
+  const X_RESERVED = new Set([
+    "compose",
+    "explore",
+    "home",
+    "i",
+    "intent",
+    "login",
+    "messages",
+    "notifications",
+    "search",
+    "settings",
+    "signup",
+    "tos",
+  ]);
+
+  const pathSegs = window.location.pathname
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let suggestedTarget: ClipTarget = "job";
+  let profilePlatform = displayHostname;
+  let profileSectionKey = "main";
+  let isLinkedInProfile = false;
+
+  if (
+    hostMatches(hostname, "linkedin.com") &&
+    pathSegs.length >= 2 &&
+    pathSegs[0].toLowerCase() === "in"
+  ) {
+    suggestedTarget = "profile";
+    profilePlatform = "linkedin";
+    isLinkedInProfile = true;
+    if (pathSegs.length >= 4 && pathSegs[2].toLowerCase() === "details") {
+      profileSectionKey = `details/${pathSegs[3].toLowerCase()}`;
+    }
+  } else if (
+    (hostname === "github.com" || hostname === "www.github.com") &&
+    pathSegs.length === 1 &&
+    !GITHUB_RESERVED.has(pathSegs[0].toLowerCase())
+  ) {
+    suggestedTarget = "profile";
+    profilePlatform = "github";
+    const tabParam = new URLSearchParams(window.location.search).get("tab")?.trim().toLowerCase();
+    if (tabParam) profileSectionKey = tabParam;
+  } else if (
+    (hostname === "x.com" ||
+      hostname === "www.x.com" ||
+      hostname === "twitter.com" ||
+      hostname === "www.twitter.com") &&
+    pathSegs.length === 1 &&
+    !X_RESERVED.has(pathSegs[0].toLowerCase())
+  ) {
+    suggestedTarget = "profile";
+    profilePlatform = "x";
+  } else if (
+    hostname === "bsky.app" &&
+    pathSegs.length >= 2 &&
+    pathSegs[0].toLowerCase() === "profile"
+  ) {
+    suggestedTarget = "profile";
+    profilePlatform = "bluesky";
+  }
+
+  function dedupeAdjacentLines(raw: string): string {
+    const lines = raw.split("\n");
+    const out: string[] = [];
+    for (const line of lines) {
+      const prev = out.length > 0 ? out[out.length - 1] : null;
+      if (line !== "" && prev === line) continue;
+      out.push(line);
+    }
+    return out.join("\n").trim();
+  }
+
+  function extractProfileDomText(root: Element): string {
+    const clone = root.cloneNode(true) as Element;
+    for (const node of Array.from(
+      clone.querySelectorAll(
+        'script, style, noscript, svg, nav, footer, aside, [role="dialog"], [role="alertdialog"]',
+      ),
+    )) {
+      node.remove();
+    }
+
+    // LinkedIn pairs visible `<span aria-hidden="true">` with `<span class="visually-hidden">`.
+    // Drop `aria-hidden="true"` only when decorative or duplicated by a visually-hidden sibling so newer
+    // SDUI markup without `.visually-hidden` is never lost and classic markup never doubles text.
+    for (const hiddenEl of Array.from(clone.querySelectorAll('[aria-hidden="true"]'))) {
+      const text = hiddenEl.textContent?.trim() ?? "";
+      if (!text) {
+        hiddenEl.remove();
+        continue;
+      }
+      const parent = hiddenEl.parentElement;
+      const hasSrSibling =
+        parent !== null &&
+        Array.from(parent.children).some(
+          (child) =>
+            child !== hiddenEl &&
+            (child.classList.contains("visually-hidden") ||
+              child.classList.contains("sr-only")) &&
+            (child.textContent?.trim().length ?? 0) > 0,
+        );
+      if (hasSrSibling) {
+        hiddenEl.remove();
+      } else {
+        hiddenEl.removeAttribute("aria-hidden");
+      }
+    }
+
+    return capUtf8(dedupeAdjacentLines(nodeToText(clone)), MAX_TEXT_BYTES);
+  }
+
+  const profileTruncations: string[] = [];
+  const pushTruncation = (msg: string) => {
+    const clean = msg.replace(/\s+/g, " ").trim();
+    if (
+      clean &&
+      !profileTruncations.some((existing) => existing.toLowerCase() === clean.toLowerCase())
+    ) {
+      profileTruncations.push(clean);
+    }
+  };
+
+  let profileRoot: Element | null = null;
+  if (isLinkedInProfile) {
+    profileRoot =
+      document.querySelector("main") ??
+      document.querySelector('[role="main"]') ??
+      document.body;
+
+    if (profileRoot) {
+      for (const anchor of Array.from(profileRoot.querySelectorAll('a[href*="/details/"]'))) {
+        const href = anchor.getAttribute("href") ?? "";
+        const match = href.match(/\/details\/([a-z0-9_-]+)/i);
+        const text = (anchor.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (match && /show all/i.test(text)) {
+          const sectionSlug = match[1].toLowerCase();
+          // Ignore the self-link if we are already on that exact detail page.
+          if (profileSectionKey !== `details/${sectionSlug}`) {
+            const label = text.replace(/\s*→\s*$/, "").trim();
+            pushTruncation(`${label} (open /details/${sectionSlug}/ to send all)`);
+          }
+        }
+      }
+
+      let seeMoreCount = 0;
+      for (const btn of Array.from(profileRoot.querySelectorAll("button, a"))) {
+        const label = (btn.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (label === "see more" || label === "…see more" || label === "...see more") {
+          seeMoreCount += 1;
+        }
+      }
+      if (seeMoreCount > 0) {
+        pushTruncation(
+          seeMoreCount === 1
+            ? "1 description collapsed behind ‘see more’"
+            : `${seeMoreCount} descriptions collapsed behind ‘see more’`,
+        );
+      }
+    }
+  } else {
+    profileRoot =
+      document.querySelector("main") ??
+      document.querySelector('[role="main"]') ??
+      chosenEl ??
+      document.body;
+  }
+
+  const profileBodyText =
+    selectedText !== null
+      ? normalizeText(selectedText)
+      : profileRoot
+        ? extractProfileDomText(profileRoot)
+        : (mainText ?? "");
+
+  let profileName: string | null = null;
+  if (isLinkedInProfile) {
+    const h1Text = profileRoot?.querySelector("h1")?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+    if (profileSectionKey === "main" && h1Text && h1Text.length <= 100) {
+      profileName = h1Text;
+    } else if (pageTitle) {
+      const stripped = pageTitle.replace(/\s*[|\-–—]\s*LinkedIn\s*$/i, "").trim();
+      const parts = stripped.split("|").map((p) => p.trim()).filter(Boolean);
+      const candidate = parts.length > 1 ? parts[parts.length - 1] : parts[0] ?? "";
+      if (candidate && candidate.length <= 80) profileName = candidate;
+    }
+  } else if (profilePlatform === "github") {
+    const vcardName = document.querySelector(".vcard-fullname, .p-name")?.textContent?.trim();
+    const vcardUser = document.querySelector(".vcard-username, .p-nickname")?.textContent?.trim();
+    profileName = vcardName || vcardUser || pathSegs[0] || null;
+  } else {
+    profileName = cleanTitleSuffix(ogTitle) ?? cleanTitleSuffix(pageTitle) ?? title;
+  }
+
+  const profileLabel =
+    profilePlatform === "linkedin"
+      ? `LinkedIn · ${profileName || pathSegs[1] || "Profile"}`
+      : profilePlatform === "github"
+        ? `GitHub · ${profileName || pathSegs[0] || "Profile"}`
+        : profilePlatform === "x"
+          ? `X · ${profileName || (pathSegs[0] ? `@${pathSegs[0]}` : "Profile")}`
+          : profilePlatform === "bluesky"
+            ? `Bluesky · ${profileName || pathSegs[1] || "Profile"}`
+            : profileName || displayHostname;
+
+  const profilePayload: ProfileClipPayload = {
+    url: window.location.href,
+    canonicalUrl,
+    pageTitle,
+    platform: profilePlatform,
+    sectionKey: profileSectionKey,
+    profileName,
+    selectedText,
+    text: profileBodyText || null,
+    truncations: profileTruncations,
+    focusWindow: true,
+  };
+
   return {
+    suggestedTarget,
     payload,
     preview: {
       title,
@@ -719,6 +976,17 @@ export function extractJobFromPage(): ExtractedCapture {
       charCount: copyText.length,
       sourceKind,
       copyText,
+    },
+    profilePayload,
+    profilePreview: {
+      label: profileLabel,
+      platform: profilePlatform,
+      sectionKey: profileSectionKey,
+      hostname: displayHostname,
+      charCount: profileBodyText.length,
+      sourceKind: selectedText !== null ? "selection" : "page",
+      truncations: profileTruncations,
+      copyText: profileBodyText,
     },
   };
 }

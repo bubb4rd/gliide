@@ -3,4 +3,4 @@
 /**
  * The app domain an action card modifies (for icon, badge, and grouping).
  */
-export type HomeActionDomain = "bank" | "master" | "jobs" | "stories" | "navigation";
+export type HomeActionDomain = "bank" | "master" | "jobs" | "stories" | "profile" | "navigation";

@@ -15,6 +15,7 @@ import type { BenchEstimate } from "./bindings/BenchEstimate";
 import type { BenchmarkView } from "./bindings/BenchmarkView";
 import type { BenchPlan } from "./bindings/BenchPlan";
 import type { BenchRunStatus } from "./bindings/BenchRunStatus";
+import type { ClippedProfileDto } from "./bindings/ClippedProfileDto";
 import type { CoverPart } from "./bindings/CoverPart";
 import type { CoverView } from "./bindings/CoverView";
 import type { CustomEdit } from "./bindings/CustomEdit";
@@ -64,6 +65,7 @@ import type { Place } from "./bindings/Place";
 import type { PracticeTurn } from "./bindings/PracticeTurn";
 import type { PrepView } from "./bindings/PrepView";
 import type { PrivacyPane } from "./bindings/PrivacyPane";
+import type { ProfileClipEvent } from "./bindings/ProfileClipEvent";
 import type { Progress } from "./bindings/Progress";
 import type { ReviewView } from "./bindings/ReviewView";
 import type { Rewritten } from "./bindings/Rewritten";
@@ -158,6 +160,8 @@ export type * from "./bindings/EntryEdit";
 export type * from "./bindings/EntryRow";
 export type * from "./bindings/EntryView";
 export type * from "./bindings/ErrorKind";
+export type * from "./bindings/ClippedPageSummaryDto";
+export type * from "./bindings/ClippedProfileDto";
 export type * from "./bindings/Exported";
 export type * from "./bindings/ExtensionBridgeStatus";
 export type * from "./bindings/ExtensionSettings";
@@ -237,6 +241,7 @@ export type * from "./bindings/PrepGap";
 export type * from "./bindings/PrepQuestion";
 export type * from "./bindings/PrepView";
 export type * from "./bindings/PrivacyPane";
+export type * from "./bindings/ProfileClipEvent";
 export type * from "./bindings/Proposal";
 export type * from "./bindings/Progress";
 export type * from "./bindings/QuestionGroup";
@@ -435,6 +440,10 @@ export const homeTweak = (turn: string, card: string, patch: HomeActionPatch) =>
 /** Undoes accepted action cards (or all accepted undoable cards on the turn when `cards` is empty). */
 export const homeUndo = (turn: string, cards: string[] = []) =>
   invoke<HomeThreadView>("home_undo", { turn, cards });
+/** Remembered clipped profiles (LinkedIn, GitHub, portfolios, etc.) for Home chat `@` mentions. */
+export const homeProfiles = () => invoke<ClippedProfileDto[]>("home_profiles");
+/** Forgets a remembered clipped profile and returns the remaining list. */
+export const homeDeleteProfile = (id: string) => invoke<ClippedProfileDto[]>("home_delete_profile", { id });
 
 // ── The export folder ──
 /** The export folder's PDFs, newest first. */
@@ -747,3 +756,8 @@ export const onSpeech = (handler: (h: Hearing) => void): Promise<UnlistenFn> =>
 /** Event `clip`: a job posting arrived from the browser helper extension. */
 export const onClip = (handler: (job: JobRow) => void): Promise<UnlistenFn> =>
   listen<JobRow>("clip", (e) => handler(e.payload));
+/** Event `profile-clip`: a profile or social bio arrived from the browser helper extension for Home chat. */
+export const onProfileClip = (handler: (ev: ProfileClipEvent) => void): Promise<UnlistenFn> =>
+  listen<ProfileClipEvent>("profile-clip", (e) => handler(e.payload));
+/** Event `logos`: one or more company logos were fetched or synced into the local store. */
+export const onLogos = (handler: () => void): Promise<UnlistenFn> => listen<void>("logos", () => handler());

@@ -11,7 +11,10 @@ import {
   type ClipResponse,
   type ExtensionSettings,
   type HealthResponse,
+  type ProfileClipPayload,
+  type ProfileClipResponse,
   type SendClipResult,
+  type SendProfileClipResult,
 } from "./types";
 
 export const SETTINGS_STORAGE_KEY = "gliide.settings";
@@ -500,6 +503,141 @@ export async function sendClip(
     });
     if (rediscovered.status === "connected" && rediscovered.port !== targetPort) {
       const retry = await postClipToPort(
+        rediscovered.port,
+        payload,
+        settings.pairingToken,
+        timeoutMs,
+        fetchImpl,
+      );
+      if (!retry.networkError) {
+        return retry.result;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    error:
+      "Could not reach gliide. Open gliide and turn on Settings → Sources → Browser extension.",
+    code: "disconnected",
+  };
+}
+
+async function postProfileClipToPort(
+  port: number,
+  payload: ProfileClipPayload,
+  pairingToken: string,
+  timeoutMs: number,
+  fetchImpl: typeof fetch,
+): Promise<{ networkError: true } | { networkError: false; result: SendProfileClipResult }> {
+  try {
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      `${LOOPBACK_HOST}:${port}/v1/clip/profile`,
+      {
+        method: "POST",
+        headers: buildClipHeaders(pairingToken),
+        body: JSON.stringify(payload),
+      },
+      timeoutMs,
+    );
+
+    let parsed: ProfileClipResponse | null = null;
+    try {
+      parsed = (await res.json()) as ProfileClipResponse;
+    } catch {
+      parsed = null;
+    }
+
+    if (res.ok && parsed && parsed.ok === true) {
+      return { networkError: false, result: parsed };
+    }
+
+    const message =
+      parsed && parsed.ok === false && typeof parsed.error === "string" && parsed.error.trim()
+        ? parsed.error.trim()
+        : defaultErrorForStatus(res.status);
+
+    return {
+      networkError: false,
+      result: {
+        ok: false,
+        error: message,
+        status: res.status,
+        code: res.status === 403 ? "auth-required" : "server-error",
+      },
+    };
+  } catch {
+    return { networkError: true };
+  }
+}
+
+export async function sendProfileClip(
+  payload: ProfileClipPayload,
+  options?: { timeoutMs?: number; healthTimeoutMs?: number; deps?: BridgeDeps },
+): Promise<SendProfileClipResult> {
+  const deps = options?.deps;
+  const allowed = await hasLoopbackPermission(deps);
+  if (!allowed) {
+    return {
+      ok: false,
+      error: "Allow local connection to 127.0.0.1 to send directly to gliide.",
+      code: "permission-required",
+    };
+  }
+
+  const { fetchImpl } = resolveDeps(deps);
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_CLIP_TIMEOUT_MS;
+  const settings = await loadSettings(deps);
+  const cachedPort = isValidPort(settings.customPort)
+    ? settings.customPort
+    : await getCachedPort(deps);
+
+  let targetPort: number | null = cachedPort;
+  let usedCachedPort = !isValidPort(settings.customPort) && cachedPort !== null;
+
+  if (targetPort === null) {
+    const health = await checkHealth({
+      timeoutMs: options?.healthTimeoutMs,
+      deps,
+    });
+    if (health.status === "permission-required") {
+      return {
+        ok: false,
+        error: "Allow local connection to 127.0.0.1 to send directly to gliide.",
+        code: "permission-required",
+      };
+    }
+    if (health.status !== "connected") {
+      return {
+        ok: false,
+        error:
+          "Could not reach gliide. Open gliide and turn on Settings → Sources → Browser extension.",
+        code: "disconnected",
+      };
+    }
+    targetPort = health.port;
+  }
+
+  const firstAttempt = await postProfileClipToPort(
+    targetPort,
+    payload,
+    settings.pairingToken,
+    timeoutMs,
+    fetchImpl,
+  );
+  if (!firstAttempt.networkError) {
+    return firstAttempt.result;
+  }
+
+  if (usedCachedPort) {
+    await clearCachedPort(deps);
+    const rediscovered = await checkHealth({
+      timeoutMs: options?.healthTimeoutMs,
+      deps,
+    });
+    if (rediscovered.status === "connected" && rediscovered.port !== targetPort) {
+      const retry = await postProfileClipToPort(
         rediscovered.port,
         payload,
         settings.pairingToken,

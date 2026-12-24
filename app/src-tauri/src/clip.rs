@@ -9,15 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use resume_ingest::BrowserCapture;
+use resume_store::ClippedPage;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
+use url::Url;
 
-use crate::dto::ExtensionBridgeStatus;
-use crate::jobs;
-use crate::state::{App, Event, blocking};
+use crate::dto::{ExtensionBridgeStatus, ProfileClipEvent};
+use crate::state::{App, Event, blocking, lock};
+use crate::{home_chat, jobs};
 
 /// First loopback port the bridge attempts to bind on `127.0.0.1`.
 pub const PORT_START: u16 = 47821;
@@ -208,6 +210,23 @@ struct ClipRequest {
     focus_window: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileClipRequest {
+    url: String,
+    canonical_url: Option<String>,
+    page_title: Option<String>,
+    platform: Option<String>,
+    section_key: Option<String>,
+    profile_name: Option<String>,
+    selected_text: Option<String>,
+    text: Option<String>,
+    #[serde(default)]
+    truncations: Vec<String>,
+    #[serde(default = "default_true")]
+    focus_window: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -230,6 +249,19 @@ struct ClipOkResponse {
     company: Option<String>,
     method: &'static str,
     duplicate: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileClipOkResponse {
+    ok: bool,
+    profile_id: String,
+    label: String,
+    platform: String,
+    section_key: String,
+    page_count: usize,
+    updated: bool,
+    truncations: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -285,7 +317,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<ServerCtx>) -> std::i
 
     if head.method == "OPTIONS" {
         if let Some(origin) = allowed_origin {
-            if matches!(path, "/v1/health" | "/v1/clip") {
+            if matches!(path, "/v1/health" | "/v1/clip" | "/v1/clip/profile") {
                 return write_preflight(&mut stream, origin).await;
             }
             return write_json(
@@ -325,6 +357,9 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<ServerCtx>) -> std::i
         ("POST", "/v1/clip") => {
             handle_clip(&mut stream, &head, allowed_origin, &ctx).await
         }
+        ("POST", "/v1/clip/profile") => {
+            handle_profile_clip(&mut stream, &head, allowed_origin, &ctx).await
+        }
         _ => {
             write_json(
                 &mut stream,
@@ -340,14 +375,16 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<ServerCtx>) -> std::i
     }
 }
 
-async fn handle_clip(
+/// Validates extension headers, bridge toggle, optional pairing token, body size, and rate limit, then reads the
+/// JSON body. Writes the appropriate HTTP error response and returns `Ok(None)` when rejected.
+async fn read_authorized_clip_body(
     stream: &mut TcpStream,
     head: &ParsedHead,
     allowed_origin: Option<&str>,
     ctx: &Arc<ServerCtx>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<(Vec<u8>, crate::dto::ExtensionSettings)>> {
     if head.headers.get("x-gliide-ext").map(String::as_str) != Some("1") {
-        return write_json(
+        write_json(
             stream,
             403,
             allowed_origin,
@@ -356,7 +393,8 @@ async fn handle_clip(
                 error: "Missing X-Gliide-Ext header",
             },
         )
-        .await;
+        .await?;
+        return Ok(None);
     }
 
     let is_json = head
@@ -364,7 +402,7 @@ async fn handle_clip(
         .get("content-type")
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
     if !is_json {
-        return write_json(
+        write_json(
             stream,
             400,
             allowed_origin,
@@ -373,12 +411,13 @@ async fn handle_clip(
                 error: "Content-Type must be application/json",
             },
         )
-        .await;
+        .await?;
+        return Ok(None);
     }
 
     let ext = ctx.app.settings().extension;
     if !ext.enabled {
-        return write_json(
+        write_json(
             stream,
             503,
             allowed_origin,
@@ -387,7 +426,8 @@ async fn handle_clip(
                 error: "Browser extension bridge is turned off in gliide Settings",
             },
         )
-        .await;
+        .await?;
+        return Ok(None);
     }
 
     if ext.require_token && !ext.token.is_empty() {
@@ -397,7 +437,7 @@ async fn handle_clip(
             .map(String::as_str)
             .unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), ext.token.as_bytes()) {
-            return write_json(
+            write_json(
                 stream,
                 403,
                 allowed_origin,
@@ -406,7 +446,8 @@ async fn handle_clip(
                     error: "Pairing token required. Copy it from gliide Settings → Sources.",
                 },
             )
-            .await;
+            .await?;
+            return Ok(None);
         }
     }
 
@@ -415,7 +456,7 @@ async fn handle_clip(
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
     else {
-        return write_json(
+        write_json(
             stream,
             400,
             allowed_origin,
@@ -424,24 +465,26 @@ async fn handle_clip(
                 error: "Missing or invalid Content-Length",
             },
         )
-        .await;
+        .await?;
+        return Ok(None);
     };
 
     if content_len > MAX_BODY_BYTES {
-        return write_json(
+        write_json(
             stream,
             413,
             allowed_origin,
             &ErrorResponse {
                 ok: false,
-                error: "Clipped page is too large (limit 2 MB). Try highlighting just the job description.",
+                error: "Clipped page is too large (limit 2 MB). Try highlighting just the relevant section.",
             },
         )
-        .await;
+        .await?;
+        return Ok(None);
     }
 
     if !ctx.check_rate_limit() {
-        return write_json(
+        write_json(
             stream,
             429,
             allowed_origin,
@@ -450,13 +493,14 @@ async fn handle_clip(
                 error: "Too many clips in a minute; wait a moment and try again.",
             },
         )
-        .await;
+        .await?;
+        return Ok(None);
     }
 
     let body = match read_body(stream, &head.body_prefix, content_len).await {
         Ok(b) => b,
         Err(_) => {
-            return write_json(
+            write_json(
                 stream,
                 400,
                 allowed_origin,
@@ -465,8 +509,23 @@ async fn handle_clip(
                     error: "Timed out or disconnected while reading clip body",
                 },
             )
-            .await;
+            .await?;
+            return Ok(None);
         }
+    };
+
+    Ok(Some((body, ext)))
+}
+
+async fn handle_clip(
+    stream: &mut TcpStream,
+    head: &ParsedHead,
+    allowed_origin: Option<&str>,
+    ctx: &Arc<ServerCtx>,
+) -> std::io::Result<()> {
+    let Some((body, ext)) = read_authorized_clip_body(stream, head, allowed_origin, ctx).await?
+    else {
+        return Ok(());
     };
 
     let req: ClipRequest = match serde_json::from_slice(&body) {
@@ -485,10 +544,25 @@ async fn handle_clip(
         }
     };
 
+    let logo_url = req.capture.logo_url.clone();
     let capture = req.capture;
     let saved = blocking(&ctx.app, move |app| jobs::add_browser_job(app, capture)).await;
     match saved {
         Ok((job, duplicate)) => {
+            if !job.company.is_empty() {
+                if let Some(url) = logo_url {
+                    tokio::spawn(crate::logo::fetch_from_url(
+                        Arc::clone(&ctx.app),
+                        job.company.clone(),
+                        url,
+                    ));
+                } else {
+                    tokio::spawn(crate::logo::fetch_logos(Arc::clone(&ctx.app)));
+                }
+            } else if let Some(url) = logo_url {
+                // LinkedIn clips often lack a company name until Extract runs; keep the hint until then.
+                crate::logo::remember_url(&ctx.app, &job.id, url);
+            }
             (ctx.app.emit)(Event::Clip(&job));
             if req.focus_window && ext.focus_window {
                 (ctx.focus)();
@@ -520,6 +594,302 @@ async fn handle_clip(
             .await
         }
     }
+}
+
+async fn handle_profile_clip(
+    stream: &mut TcpStream,
+    head: &ParsedHead,
+    allowed_origin: Option<&str>,
+    ctx: &Arc<ServerCtx>,
+) -> std::io::Result<()> {
+    let Some((body, ext)) = read_authorized_clip_body(stream, head, allowed_origin, ctx).await?
+    else {
+        return Ok(());
+    };
+
+    let req: ProfileClipRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            return write_json(
+                stream,
+                400,
+                allowed_origin,
+                &ErrorResponse {
+                    ok: false,
+                    error: "Invalid profile clip payload",
+                },
+            )
+            .await;
+        }
+    };
+
+    let focus_window = req.focus_window;
+    let normalized = match normalize_profile_capture(req) {
+        Ok(n) => n,
+        Err(msg) => {
+            return write_json(
+                stream,
+                400,
+                allowed_origin,
+                &ErrorResponse {
+                    ok: false,
+                    error: &msg,
+                },
+            )
+            .await;
+        }
+    };
+
+    let saved = blocking(&ctx.app, move |app| {
+        let page = ClippedPage {
+            section_key: normalized.section_key.clone(),
+            url: normalized.page_url,
+            title: normalized.page_title,
+            text: normalized.text,
+            truncations: normalized.truncations,
+            captured_at: String::new(),
+        };
+        let (row, updated) = lock(&app.store).upsert_clipped_profile(
+            &normalized.platform,
+            &normalized.label,
+            &normalized.canonical_url,
+            page,
+        )?;
+        Ok((home_chat::profile_dto(&row), normalized.section_key, updated))
+    })
+    .await;
+
+    match saved {
+        Ok((profile, section_key, updated)) => {
+            let event = ProfileClipEvent {
+                profile: profile.clone(),
+                section_key: section_key.clone(),
+                updated,
+            };
+            (ctx.app.emit)(Event::ProfileClip(&event));
+            if focus_window && ext.focus_window {
+                (ctx.focus)();
+            }
+            let truncations: Vec<String> = profile
+                .pages
+                .iter()
+                .flat_map(|p| p.truncations.iter().cloned())
+                .collect();
+            let resp = ProfileClipOkResponse {
+                ok: true,
+                profile_id: profile.id,
+                label: profile.label,
+                platform: profile.platform,
+                section_key,
+                page_count: profile.pages.len(),
+                updated,
+                truncations,
+            };
+            write_json(stream, 200, allowed_origin, &resp).await
+        }
+        Err(err) => {
+            write_json(
+                stream,
+                500,
+                allowed_origin,
+                &ErrorResponse {
+                    ok: false,
+                    error: &err.message,
+                },
+            )
+            .await
+        }
+    }
+}
+
+struct NormalizedProfileCapture {
+    platform: String,
+    label: String,
+    canonical_url: String,
+    section_key: String,
+    page_url: String,
+    page_title: String,
+    text: String,
+    truncations: Vec<String>,
+}
+
+fn normalize_profile_capture(req: ProfileClipRequest) -> Result<NormalizedProfileCapture, String> {
+    const MIN_PROFILE_CHARS: usize = 40;
+    const MAX_PROFILE_PAGE_CHARS: usize = 24_000;
+
+    let parsed = Url::parse(req.url.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| "Profile link must start with http:// or https://".to_owned())?;
+
+    let raw_text = req
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= MIN_PROFILE_CHARS)
+        .or_else(|| req.text.as_deref().map(str::trim))
+        .unwrap_or("");
+    if raw_text.chars().count() < MIN_PROFILE_CHARS {
+        return Err(
+            "Not enough profile text found on this page. Scroll down or highlight your bio and try again."
+                .to_owned(),
+        );
+    }
+
+    let text = if raw_text.chars().count() > MAX_PROFILE_PAGE_CHARS {
+        raw_text.chars().take(MAX_PROFILE_PAGE_CHARS).collect()
+    } else {
+        raw_text.to_owned()
+    };
+
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let display_host = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    let clean_name = req
+        .profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let page_title = req
+        .page_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&display_host)
+        .to_owned();
+
+    let (platform, canonical_url, section_key, label) =
+        if (host == "linkedin.com" || host.ends_with(".linkedin.com"))
+            && segs.len() >= 2
+            && segs[0].eq_ignore_ascii_case("in")
+        {
+            let handle = segs[1].to_ascii_lowercase();
+            let canon = format!("https://www.linkedin.com/in/{handle}");
+            let section = if segs.len() >= 4 && segs[2].eq_ignore_ascii_case("details") {
+                format!("details/{}", segs[3].to_ascii_lowercase())
+            } else if let Some(sk) = req.section_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                sk.to_ascii_lowercase()
+            } else {
+                "main".to_owned()
+            };
+            let display = clean_name
+                .or_else(|| clean_linkedin_title(&page_title))
+                .unwrap_or_else(|| handle.clone());
+            ("linkedin".to_owned(), canon, section, format!("LinkedIn · {display}"))
+        } else if (host == "github.com" || host == "www.github.com") && !segs.is_empty() {
+            let handle = segs[0].to_owned();
+            let canon = format!("https://github.com/{}", handle.to_ascii_lowercase());
+            let tab = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "tab")
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty());
+            let section = tab
+                .or_else(|| req.section_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase))
+                .unwrap_or_else(|| "main".to_owned());
+            let display = clean_name.unwrap_or_else(|| handle.clone());
+            ("github".to_owned(), canon, section, format!("GitHub · {display}"))
+        } else if (host == "x.com" || host == "www.x.com" || host == "twitter.com" || host == "www.twitter.com")
+            && !segs.is_empty()
+        {
+            let handle = segs[0].to_ascii_lowercase();
+            let canon = format!("https://x.com/{handle}");
+            let display = clean_name.unwrap_or_else(|| format!("@{handle}"));
+            ("x".to_owned(), canon, "main".to_owned(), format!("X · {display}"))
+        } else if host == "bsky.app" && segs.len() >= 2 && segs[0] == "profile" {
+            let handle = segs[1].to_ascii_lowercase();
+            let canon = format!("https://bsky.app/profile/{handle}");
+            let display = clean_name.unwrap_or_else(|| handle.clone());
+            ("bluesky".to_owned(), canon, "main".to_owned(), format!("Bluesky · {display}"))
+        } else {
+            let platform = req
+                .platform
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| display_host.clone());
+            let base_url = req
+                .canonical_url
+                .as_deref()
+                .and_then(|u| Url::parse(u.trim()).ok())
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .unwrap_or_else(|| parsed.clone());
+            let mut canon = format!(
+                "{}://{}{}",
+                base_url.scheme(),
+                base_url.host_str().unwrap_or(&display_host).to_ascii_lowercase(),
+                base_url.path().trim_end_matches('/')
+            );
+            if canon.ends_with("://") {
+                canon = req.url.trim().to_owned();
+            }
+            let section = req
+                .section_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "main".to_owned());
+            let label = clean_name
+                .or_else(|| {
+                    let t = page_title.trim();
+                    (!t.is_empty() && t.len() <= 80).then(|| t.to_owned())
+                })
+                .unwrap_or_else(|| display_host.clone());
+            (platform, canon, section, label)
+        };
+
+    let mut truncations: Vec<String> = Vec::new();
+    for raw in req.truncations {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !truncations.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+            truncations.push(trimmed.chars().take(180).collect());
+        }
+        if truncations.len() >= 10 {
+            break;
+        }
+    }
+
+    Ok(NormalizedProfileCapture {
+        platform,
+        label,
+        canonical_url,
+        section_key,
+        page_url: parsed.to_string(),
+        page_title,
+        text,
+        truncations,
+    })
+}
+
+fn clean_linkedin_title(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    let stripped = trimmed
+        .strip_suffix("| LinkedIn")
+        .or_else(|| trimmed.strip_suffix("- LinkedIn"))
+        .unwrap_or(trimmed)
+        .trim();
+    // Sub-pages often have titles like `"Skills | Jane Doe"` — take the person's name when present.
+    let candidate = stripped
+        .split('|')
+        .next_back()
+        .map(str::trim)
+        .unwrap_or(stripped);
+    let candidate = candidate
+        .split(" - ")
+        .next()
+        .map(str::trim)
+        .unwrap_or(candidate);
+    (!candidate.is_empty() && candidate.len() <= 80).then(|| candidate.to_owned())
 }
 
 fn is_allowed_extension_origin(origin: &str) -> bool {
@@ -913,5 +1283,132 @@ mod tests {
         let st = bridge.reconcile(Arc::clone(&app), Arc::clone(&focus)).await;
         assert!(!st.enabled && !st.listening && st.port.is_none());
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn post_clip_profile_stores_merges_subpages_and_emits_event() {
+        let dir = std::env::temp_dir().join(format!("gliide-clip-prof-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(String, String, bool)>::new()));
+        let events_emit = Arc::clone(&events);
+        let app = Arc::new(
+            App::open(
+                &dir,
+                Box::new(move |ev| {
+                    if let Event::ProfileClip(p) = ev {
+                        events_emit.lock().unwrap().push((
+                            p.profile.id.clone(),
+                            p.section_key.clone(),
+                            p.updated,
+                        ));
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+        let mut s = app.settings();
+        s.extension.enabled = true;
+        app.put_settings(&s).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let focused = Arc::new(AtomicUsize::new(0));
+        let focused_cb = Arc::clone(&focused);
+        let (tx, rx) = oneshot::channel();
+        let ctx = Arc::new(ServerCtx {
+            app: Arc::clone(&app),
+            version: "0.16.3-test".into(),
+            focus: Arc::new(move || {
+                focused_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+            limiter: Mutex::new(VecDeque::new()),
+        });
+        let handle = tokio::spawn(serve(listener, rx, ctx));
+
+        // Preflight on /v1/clip/profile succeeds for extension origins.
+        let (status, head, _) = send_raw(
+            port,
+            "OPTIONS /v1/clip/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 204);
+        assert!(head.contains("Access-Control-Allow-Origin: chrome-extension://abc"));
+
+        // 1. Clip LinkedIn main page with a skills truncation flag.
+        let main_payload = serde_json::json!({
+            "url": "https://www.linkedin.com/in/Jane-Doe/?trk=public",
+            "pageTitle": "Jane Doe | LinkedIn",
+            "profileName": "Jane Doe",
+            "text": "Jane Doe\nSoftware Engineer at Acme Widgets Co.\nAbout: Building reliable backend services in Rust and TypeScript.",
+            "truncations": ["Show all 24 skills"],
+            "focusWindow": true
+        })
+        .to_string();
+        let req1 = format!(
+            "POST /v1/clip/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nContent-Type: application/json\r\nX-Gliide-Ext: 1\r\nContent-Length: {}\r\n\r\n{}",
+            main_payload.len(),
+            main_payload
+        );
+        let (status, _, body) = send_raw(port, &req1).await;
+        assert_eq!(status, 200, "body: {body}");
+        let v1: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v1["ok"], true);
+        assert_eq!(v1["platform"], "linkedin");
+        assert_eq!(v1["label"], "LinkedIn · Jane Doe");
+        assert_eq!(v1["sectionKey"], "main");
+        assert_eq!(v1["pageCount"], 1);
+        assert_eq!(v1["updated"], false);
+        assert_eq!(v1["truncations"], serde_json::json!(["Show all 24 skills"]));
+        let profile_id = v1["profileId"].as_str().unwrap().to_owned();
+
+        // 2. Clip LinkedIn /details/skills/ — merges into same profile, preserves label, resolves skills truncation.
+        let skills_payload = serde_json::json!({
+            "url": "https://www.linkedin.com/in/jane-doe/details/skills/",
+            "pageTitle": "Skills | Jane Doe | LinkedIn",
+            "text": "Skills\nRust\nTypeScript\nPostgreSQL\nDocker\nCompTIA Security+\nLinux administration",
+            "truncations": [],
+            "focusWindow": true
+        })
+        .to_string();
+        let req2 = format!(
+            "POST /v1/clip/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nContent-Type: application/json\r\nX-Gliide-Ext: 1\r\nContent-Length: {}\r\n\r\n{}",
+            skills_payload.len(),
+            skills_payload
+        );
+        let (status, _, body) = send_raw(port, &req2).await;
+        assert_eq!(status, 200, "body: {body}");
+        let v2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v2["profileId"], profile_id);
+        assert_eq!(v2["label"], "LinkedIn · Jane Doe");
+        assert_eq!(v2["sectionKey"], "details/skills");
+        assert_eq!(v2["pageCount"], 2);
+        assert_eq!(v2["updated"], true);
+        assert_eq!(v2["truncations"], serde_json::json!([]));
+        assert_eq!(focused.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[
+                (profile_id.clone(), "main".to_owned(), false),
+                (profile_id, "details/skills".to_owned(), true),
+            ]
+        );
+
+        // 3. Too-short profile payload → 400.
+        let short_payload = serde_json::json!({
+            "url": "https://github.com/janedoe",
+            "text": "hi"
+        })
+        .to_string();
+        let req3 = format!(
+            "POST /v1/clip/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nContent-Type: application/json\r\nX-Gliide-Ext: 1\r\nContent-Length: {}\r\n\r\n{}",
+            short_payload.len(),
+            short_payload
+        );
+        let (status, _, _) = send_raw(port, &req3).await;
+        assert_eq!(status, 400);
+
+        let _ = tx.send(());
+        let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

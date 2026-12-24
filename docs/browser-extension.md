@@ -40,20 +40,16 @@ click.
 - Copies clean plain text straight to the clipboard ready to paste into gliide or anywhere else.
 
 ### Mode B — Send to gliide
-1. User clicks the gliide toolbar icon (or presses the extension shortcut, e.g. `Alt+Shift+G`).
-2. Popup opens, injects the on-demand extractor into the active tab, and pings `GET http://127.0.0.1:<port>/v1/health`
-   (250 ms timeout).
-3. Popup displays a compact preview of what was captured (detected role/company, character count, and source:
-   `Selection`, `JobPosting data`, or `Page text`) alongside connection status (`Connected · gliide 0.14.0` or
-   `gliide isn't running`).
+1. Click the gliide toolbar icon.
+2. The popup reads the active tab and checks the desktop connection.
+3. Review the role, employer, source and excerpt. Expand to see the full text or edit it.
 4. User clicks **Send to gliide** (or presses `Enter`):
    - Background service worker `POST`s the payload to `http://127.0.0.1:<port>/v1/clip`.
    - gliide parses the capture via `resume_ingest::from_browser`, stores the `Posting` (with URL + metadata intact),
      emits the `clip` event to the Svelte UI, unminimizes/focuses the main window, and navigates to `/jobs/<id>` (which
      runs Extract automatically).
    - Popup confirms **Opened in gliide** (or **Already in gliide** if the exact posting text already exists).
-5. **Fallback when gliide is closed:** Primary button becomes **Copy job text** with a short hint ("Open gliide to send
-   directly, or copy text now").
+5. **Fallback when gliide is closed:** **Copy text** becomes the primary action. **Retry** checks the connection again.
 
 ## Architecture Overview
 
@@ -265,13 +261,12 @@ extension/
   entrypoints/
     background.ts              # Loopback port discovery, GET /v1/health, POST /v1/clip, badge feedback
     popup/
-      index.html               # Compact ~320px Paper & Ink popup (light/dark + reduced-motion)
-      main.ts                  # Preview state, Send to gliide, Copy text, error/fallback handling
-      style.css                # Matches design/tokens.css values (paper/ink/accent)
+      Popup.svelte             # Job and profile preview, editable text, copy and send actions
     options/
-      index.html               # Optional pairing token input, custom port override, shortcut hint
-      main.ts
+      Options.svelte           # Desktop connection, pairing, port and shortcut
   lib/
+    screen.ts                  # System theme, shared desktop styles and connection checks
+    preview.ts                 # Connection states, excerpts and plain text clips
     extract.ts                 # Injected on-demand into active tab via scripting.executeScript
     bridge.ts                  # Loopback client (health check, port cache, POST /v1/clip)
     format.ts                  # Clean plain-text formatter for Mode A (Copy text)
@@ -329,21 +324,16 @@ Runs inside the active tab only when invoked. Must stay lightweight and resilien
    immediately.
 
 ### Popup UX & Visual Spec
-- **Size:** `320px` wide, compact vertical rhythm, zero scrollbars on typical pages.
-- **Visual language:** Follows gliide's **Paper & Ink** palette (`#FAF9F6` paper / `#18181B` ink in light; dark mode
-  via `prefers-color-scheme: dark`; `prefers-reduced-motion: reduce` disables transitions).
-- **States:**
-  - *Ready + Connected:* Shows role/company preview, source pill (`Selection` / `JobPosting` / `Page text` + char
-    count), green status dot (`gliide 0.14.0`), primary **Send to gliide** (`Enter`) button, secondary **Copy text** (`C`)
-    button.
-  - *Ready + gliide Closed:* Neutral status dot (`gliide isn't running`), primary **Copy text** (`Enter`) button,
-    secondary muted note ("Start gliide to send directly").
-  - *Sent:* Inline check state (`Opened in gliide` or `Already in gliide`) and auto-closes popup after ~900 ms (or on
-    `Esc`).
-  - *Unreadable / Restricted Page* (`chrome://`, `about:`, PDF viewer, `< 100` chars): Explains clearly ("Can't read
-    this page—highlight the job description and try again").
+- The popup uses `--clip-width` (360px), Paper & Ink components, system colors and reduced motion.
+- A job or profile preview shows the source, character count and an expandable excerpt. **Enter** sends
+  when connected and copies when disconnected. **C** copies the text.
+- Generic page captures open as editable **Raw page text**. An unreadable page offers a paste field.
+  In the editor, **⌘ Enter** or **Ctrl Enter** runs the primary action. Plain Enter inserts a newline.
+  Edited jobs use the selected text field and the available source URL. They omit HTML and metadata.
+- **Send** requires at least 80 characters for a job or 40 for a profile. **Copy text** works offline.
+- A successful send shows confirmation, including duplicate status, and closes after 900 ms.
 - **Direct shortcut (`Alt+Shift+G`):** Clips immediately without opening the popup; flashes toolbar badge `✓` (green,
-  2 s) on success, `📋` if copied via fallback, or `!` (amber) on error.
+  2 s) on success, `CP` if copied via fallback, or `!` (amber) on error.
 
 ---
 

@@ -555,15 +555,18 @@ fn print_push_outcome(outcome: &PushOutcome) {
 
 fn print_import_report(r: &ImportReport) {
     println!(
-        "Restored: bank={}, masters={}, stories={}, applications={}, rounds={}, debriefs={}, postings={}, analyses={}, practice={}, dig_answers={}, revisions={}",
+        "Restored: bank={}, masters={}, stories={}, applications={}, rounds={}, preps={}, debriefs={}, postings={}, requirements={}, analyses={}, logos={}, practice={}, dig_answers={}, revisions={}",
         if r.has_bank { "yes" } else { "no" },
         r.masters,
         r.stories,
         r.applications,
         r.rounds,
+        r.preps,
         r.debriefs,
         r.postings,
+        r.requirements,
         r.analyses,
+        r.logos,
         r.practice,
         r.dig_answers,
         r.historical_revisions
@@ -574,8 +577,12 @@ fn print_snapshot_summary(snap: &RepoSnapshot) {
     let has_bank = snap.contains_key("bank.json");
     let has_settings = snap.contains_key("settings.json");
     let count_prefix = |prefix: &str| snap.keys().filter(|k| k.starts_with(prefix)).count();
+    let logo_files = snap
+        .keys()
+        .filter(|k| k.starts_with("logos/") && k.as_str() != "logos/index.json")
+        .count();
     println!(
-        "Portable snapshot ({} files): bank={}, settings={}, masters={}, stories={}, applications={}, postings={}, analyses={}, practice={}, digs={}, revisions={}",
+        "Portable snapshot ({} files): bank={}, settings={}, masters={}, stories={}, applications={}, postings={}, analyses={}, logos={}, practice={}, digs={}, revisions={}",
         snap.len(),
         if has_bank { "yes" } else { "no" },
         if has_settings { "yes" } else { "no" },
@@ -584,6 +591,7 @@ fn print_snapshot_summary(snap: &RepoSnapshot) {
         count_prefix("applications/"),
         count_prefix("postings/"),
         count_prefix("analyses/"),
+        logo_files,
         count_prefix("practice/"),
         count_prefix("digs/"),
         count_prefix("revisions/"),

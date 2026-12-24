@@ -1,15 +1,13 @@
 <!--
-  Home empty-state landing canvas (Paper & Ink): serif greeting, airy composer, and 3 compact starter chips.
+  Home empty-state landing canvas (Paper & Ink): serif greeting, airy composer, and compact starter chips.
   When a backdrop is chosen in Settings → Appearance, it paints behind the toolbar and top of the canvas with
   translucent surfaces over it.
 -->
 <script lang="ts">
-  import Award from "@lucide/svelte/icons/award";
-  import FileText from "@lucide/svelte/icons/file-text";
-  import Layers from "@lucide/svelte/icons/layers";
   import type { HomeMention } from "$lib/api";
   import { app } from "$lib/stores/app.svelte";
-  import { Backdrop, Icon, type BackdropName } from "$lib/ui";
+  import { home } from "$lib/stores/home.svelte";
+  import { Backdrop, type BackdropName } from "$lib/ui";
   import HomeComposer from "./HomeComposer.svelte";
 
   interface Props {
@@ -23,29 +21,43 @@
   let composer = $state<HomeComposer>();
 
   interface Starter {
-    icon: typeof Award;
+    kind?: "profile";
     title: string;
     prompt: string;
   }
 
   const STARTERS: Starter[] = [
     {
-      icon: Award,
       title: "Add a certification",
       prompt:
         "Add my AWS Certified Solutions Architect – Associate (Mar 2026) to my experience bank and show it on my resume below Education.",
     },
     {
-      icon: Layers,
       title: "Update skills & experience",
       prompt: "Add Docker, Kubernetes, and Terraform to my experience bank skills.",
     },
     {
-      icon: FileText,
       title: "Edit a master resume",
       prompt: "Create a clean 1-page master resume focused on backend and distributed systems.",
     },
+    {
+      kind: "profile",
+      title: "Review LinkedIn or bio",
+      prompt: "Help me improve my LinkedIn and social bios based on my experience bank, master resumes, and saved jobs.",
+    },
   ];
+
+  function pickStarter(s: Starter) {
+    if (s.kind === "profile" && home.profiles.length > 0) {
+      const latest = home.profiles[0];
+      composer?.prefill(
+        `Review my ${latest.label} against my experience bank, master resumes, and saved jobs, and suggest high-impact edits.`,
+        [{ kind: "profile", id: latest.id, label: latest.label }],
+      );
+      return;
+    }
+    composer?.prefill(s.prompt);
+  }
 
   function firstName(full: string): string {
     const nick = full.match(/\(([^)]+)\)/)?.[1]?.trim();
@@ -65,8 +77,7 @@
 
       <div class="starters" role="list" aria-label="Suggested tasks">
         {#each STARTERS as s (s.title)}
-          <button type="button" class="starter" onclick={() => composer?.prefill(s.prompt)}>
-            <span class="starter__icon" aria-hidden="true"><Icon icon={s.icon} size={14} weight="medium" /></span>
+          <button type="button" class="starter" onclick={() => pickStarter(s)}>
             <span class="starter__title">{s.title}</span>
           </button>
         {/each}
@@ -124,9 +135,8 @@
   .starter {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1-5);
     height: var(--control-md);
-    padding: 0 var(--space-3) 0 var(--space-2-5);
+    padding: 0 var(--space-3);
     border: 1px solid transparent;
     border-radius: var(--radius-full);
     background: var(--surface);
@@ -151,21 +161,12 @@
       color: var(--ink);
       box-shadow: var(--shadow-border-hover);
     }
-    .starter:hover .starter__icon {
-      color: var(--ink-2);
-    }
   }
   @media (prefers-reduced-motion: no-preference) {
     .starter:not(:disabled):active {
       scale: var(--press-scale);
       transition: scale var(--dur-fast) var(--ease-out);
     }
-  }
-  .starter__icon {
-    display: inline-flex;
-    flex: none;
-    color: var(--ink-3);
-    transition: color var(--dur-instant) var(--ease-out);
   }
   .starter__title {
     white-space: nowrap;

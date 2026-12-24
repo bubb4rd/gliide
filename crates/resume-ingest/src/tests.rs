@@ -826,3 +826,33 @@ fn icon_links_order_resolve_and_drop_boards() {
         ["https://clever.co/favicon.ico"]
     );
 }
+
+#[test]
+fn employer_homepages_and_logo_url_filters() {
+    assert_eq!(
+        logos::employer_homepages("https://careers.acme.com/roles/123"),
+        ["https://careers.acme.com/", "https://acme.com/"]
+    );
+    assert_eq!(
+        logos::employer_homepages("https://stripe.com/jobs/listing/swe"),
+        ["https://stripe.com/"]
+    );
+    // Second-level ccTLDs must not strip `careers.` down to `co.uk`.
+    assert_eq!(
+        logos::employer_homepages("https://careers.co.uk/jobs"),
+        ["https://careers.co.uk/"]
+    );
+    assert!(logos::employer_homepages("https://boards.greenhouse.io/acme/jobs/1").is_empty());
+    assert!(logos::employer_homepages("https://www.linkedin.com/jobs/view/123").is_empty());
+    assert!(logos::is_board_url("https://jobs.lever.co/acme/123"));
+    assert!(!logos::is_board_url("https://acme.com/careers"));
+
+    // Browser-clip direct logo hints allow employer hosts and `media.licdn.com`, blocking board & UI chrome hosts.
+    assert!(logos::is_allowed_logo_url(
+        "https://media.licdn.com/dms/image/C4D0BAQ/company-logo_200_200/0"
+    ));
+    assert!(logos::is_allowed_logo_url("https://cdn.acme.com/logo.png"));
+    assert!(!logos::is_allowed_logo_url("https://static.licdn.com/sc/h/logo.png"));
+    assert!(!logos::is_allowed_logo_url("https://boards.greenhouse.io/logo.png"));
+    assert!(!logos::is_allowed_logo_url("javascript:alert(1)"));
+}

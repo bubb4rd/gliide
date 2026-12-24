@@ -5,15 +5,18 @@
   to the composer.
 -->
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import Archive from "@lucide/svelte/icons/archive";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import Briefcase from "@lucide/svelte/icons/briefcase";
   import Check from "@lucide/svelte/icons/check";
+  import Copy from "@lucide/svelte/icons/copy";
   import FileText from "@lucide/svelte/icons/file-text";
   import Info from "@lucide/svelte/icons/info";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Undo2 from "@lucide/svelte/icons/undo-2";
+  import UserRound from "@lucide/svelte/icons/user-round";
   import X from "@lucide/svelte/icons/x";
   import type { HomeActionCard, HomeActionDomain, HomeActionPatch } from "$lib/api";
   import Button from "./Button.svelte";
@@ -29,6 +32,7 @@
     onreject?: () => unknown;
     ontweak?: (patch: HomeActionPatch) => unknown;
     onundo?: () => unknown;
+    oncopy?: (text: string) => unknown;
     onopen?: (route: string) => unknown;
     onmove?: (from: HTMLElement, by: 1 | -1) => void;
     onescape?: () => void;
@@ -41,6 +45,7 @@
     onreject,
     ontweak,
     onundo,
+    oncopy,
     onopen,
     onmove,
     onescape,
@@ -51,6 +56,7 @@
     master: FileText,
     jobs: Briefcase,
     stories: BookOpen,
+    profile: UserRound,
     navigation: ArrowUpRight,
   };
 
@@ -63,6 +69,8 @@
 
   let editing = $state(false);
   let expanded = $state(false);
+  let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let focused = $state(false);
   let hovered = $state(false);
   let ringed = $state(false);
@@ -79,7 +87,21 @@
   let draftItems = $state("");
 
   const lit = $derived(focused || hovered);
+  const isProfile = $derived(card.domain === "profile");
+  const canCopy = $derived(!!card.copyText && !!oncopy);
   const canTweak = $derived(card.state === "pending" && card.tweakable && !!card.editable && !!ontweak);
+
+  function copyText() {
+    if (!card.copyText || !oncopy) return;
+    void oncopy(card.copyText);
+    copied = true;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copied = false;
+    }, 1600);
+  }
+
+  onDestroy(() => clearTimeout(copiedTimer));
 
   function startTweak() {
     if (!canTweak || !ready || !card.editable) return;
@@ -137,6 +159,7 @@
     const handlers: Record<string, (() => unknown) | false | undefined> = {
       ArrowDown: onmove && (() => onmove(el!, 1)),
       ArrowUp: onmove && (() => onmove(el!, -1)),
+      c: canCopy && copyText,
       a: pending && onaccept,
       x: pending && onreject,
       t: pending && canTweak && startTweak,
@@ -159,7 +182,7 @@
   class={["ac", `ac--${card.state}`, card.destructive && card.state === "pending" && "ac--destructive", ringed && "ac--ring"]}
   data-card
   tabindex="0"
-  aria-label="Action {card.index}, {card.breadcrumb}, {card.title}, {STATES[card.state]}"
+  aria-label="Action {card.index}, {card.breadcrumb}, {card.title}, {isProfile && card.state === 'accepted' ? 'done' : isProfile && card.state === 'rejected' ? 'dismissed' : STATES[card.state]}"
   {onkeydown}
   onfocusin={(e) => {
     focused = true;
@@ -178,10 +201,19 @@
     <span class="crumb">{card.breadcrumb}</span>
 
     {#if card.state === "accepted"}
-      <span class="state state--ok"><Icon icon={Check} size={14} weight="medium" />Accepted</span>
+      <span class="state state--ok"><Icon icon={Check} size={14} weight="medium" />{isProfile ? "Done" : "Accepted"}</span>
       {#if card.lines.length}
         <Button variant="ghost" size="sm" aria-expanded={expanded} onclick={() => (expanded = !expanded)}>
           {expanded ? "Hide" : "Details"}
+        </Button>
+      {/if}
+      {#if canCopy && expanded}
+        <Button variant="ghost" size="sm" onclick={copyText}>
+          <span class="swap-icon" aria-hidden="true">
+            <span class={["swap-icon__layer", !copied && "swap-icon__layer--on"]}><Icon icon={Copy} size={14} weight="medium" /></span>
+            <span class={["swap-icon__layer", copied && "swap-icon__layer--on"]}><Icon icon={Check} size={14} weight="medium" /></span>
+          </span>
+          {copied ? "Copied" : "Copy"}
         </Button>
       {/if}
       {#if card.route && onopen}
@@ -198,7 +230,7 @@
         >
       {/if}
     {:else if card.state === "rejected"}
-      <span class="state">Rejected</span>
+      <span class="state">{isProfile ? "Dismissed" : "Rejected"}</span>
     {:else if card.state === "undone"}
       <span class="state">Undone</span>
     {/if}
@@ -306,6 +338,53 @@
       {#if editing}
         <Button size="sm" variant="primary" icon={Check} kbd="⏎" onclick={saveTweak}>Save</Button>
         <Button variant="ghost" size="sm" kbd="Esc" onclick={stopTweak}>Cancel</Button>
+      {:else if isProfile}
+        {#if canCopy}
+          <Button
+            size="sm"
+            variant="default"
+            kbd={lit ? "C" : undefined}
+            onclick={copyText}
+          >
+            <span class="swap-icon" aria-hidden="true">
+              <span class={["swap-icon__layer", !copied && "swap-icon__layer--on"]}><Icon icon={Copy} size={14} weight="medium" /></span>
+              <span class={["swap-icon__layer", copied && "swap-icon__layer--on"]}><Icon icon={Check} size={14} weight="medium" /></span>
+            </span>
+            {copied ? "Copied" : "Copy"}
+          </Button>
+        {/if}
+        <Button
+          size="sm"
+          variant={canCopy ? "ghost" : "default"}
+          icon={Check}
+          kbd={lit ? "A" : undefined}
+          disabled={!ready || !onaccept}
+          onclick={() => onaccept?.()}
+        >
+          Mark done
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={X}
+          kbd={lit ? "X" : undefined}
+          disabled={!ready || !onreject}
+          onclick={() => onreject?.()}
+        >
+          Dismiss
+        </Button>
+        {#if canTweak}
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={Pencil}
+            kbd={lit ? "T" : undefined}
+            disabled={!ready}
+            onclick={startTweak}
+          >
+            Tweak
+          </Button>
+        {/if}
       {:else}
         <Button
           size="sm"
@@ -340,7 +419,7 @@
           </Button>
         {/if}
       {/if}
-      <span class="meta waiting">Waiting on you</span>
+      <span class="meta waiting">{isProfile ? (canCopy ? "Copy to profile" : "Update on profile") : "Waiting on you"}</span>
     </footer>
   {/if}
 </section>
@@ -518,5 +597,37 @@
   .waiting {
     margin-inline-start: auto;
     padding-inline-end: var(--space-1);
+  }
+
+  .swap-icon {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    margin-inline-start: -2px;
+  }
+  .swap-icon__layer {
+    grid-area: 1 / 1;
+    display: inline-flex;
+    opacity: 0;
+    transition: opacity var(--dur-base) var(--ease-emphasized);
+  }
+  .swap-icon__layer--on {
+    opacity: 1;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .swap-icon__layer {
+      scale: 0.25;
+      filter: blur(4px);
+      transition:
+        opacity var(--dur-base) var(--ease-emphasized),
+        scale var(--dur-base) var(--ease-emphasized),
+        filter var(--dur-base) var(--ease-emphasized);
+    }
+    .swap-icon__layer--on {
+      scale: 1;
+      filter: blur(0px);
+    }
   }
 </style>
