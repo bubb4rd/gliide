@@ -73,7 +73,13 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: extension/pnpm-lock.yaml
+          cache-dependency-path: |
+            extension/pnpm-lock.yaml
+            app/pnpm-lock.yaml
+
+      - name: Install shared app dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
 
       - name: Install extension dependencies
         working-directory: extension
