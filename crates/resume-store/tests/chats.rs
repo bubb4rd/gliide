@@ -236,5 +236,6 @@ fn migrates_from_retired_v21_dev_store() {
         )
         .unwrap();
     assert_eq!(old_exists, 0);
+    drop(conn);
     std::fs::remove_dir_all(&dir).unwrap();
 }
