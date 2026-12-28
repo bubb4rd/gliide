@@ -16,14 +16,36 @@ const PLATFORM_SCRIPT: &str = if cfg!(target_os = "macos") {
 
 /// Set before any page script runs when the native material sits behind the webview; `app.html` turns it into
 /// `data-vibrancy` on the root so CSS lets the sidebar go translucent. Without it the sidebar stays opaque.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const VIBRANCY_FLAG: &str = "window.__EZ_VIBRANCY__ = true;";
+
+/// Returns true on Windows 11 (build 22000+) when desktop transparency effects are enabled so Mica renders cleanly;
+/// returns false on Windows 10 or when transparency is disabled in Windows Personalization settings.
+#[cfg(target_os = "windows")]
+fn windows_mica_eligible() -> bool {
+    let build = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .ok()
+        .and_then(|k| k.get_string("CurrentBuildNumber").ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if build < 22_000 {
+        return false;
+    }
+    let transparency = windows_registry::CURRENT_USER
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .ok()
+        .and_then(|k| k.get_u32("EnableTransparency").ok())
+        .unwrap_or(1);
+    transparency != 0
+}
 
 /// Strips macOS-only overlay/transparency flags and drops the native Windows titlebar while keeping DWM shadow,
 /// rounded corners, resize borders and taskbar-aware maximization so `Toolbar` carries the window chrome.
+/// Enables transparent WebView2 backing only when Windows 11 Mica will be applied (`mica == true`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn windows_window_config(mut config: WindowConfig) -> WindowConfig {
-    config.transparent = false;
+fn windows_window_config(mut config: WindowConfig, mica: bool) -> WindowConfig {
+    config.transparent = mica;
     config.decorations = false;
     config.shadow = true;
     config.hidden_title = false;
@@ -55,7 +77,9 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         .clone();
 
     #[cfg(target_os = "windows")]
-    let config = windows_window_config(config);
+    let mica = windows_mica_eligible();
+    #[cfg(target_os = "windows")]
+    let config = windows_window_config(config, mica);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let config = native_window_config(config);
 
@@ -80,7 +104,21 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
             window.eval("delete window.__EZ_VIBRANCY__; document.documentElement.removeAttribute('data-vibrancy');")?;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if mica {
+            let window = builder.initialization_script(VIBRANCY_FLAG).build()?;
+            if let Err(e) = window_vibrancy::apply_mica(&window, None) {
+                eprintln!("gliide: Windows Mica unavailable ({e}); using the opaque sidebar");
+                window.eval(
+                    "delete window.__EZ_VIBRANCY__; document.documentElement.removeAttribute('data-vibrancy');",
+                )?;
+            }
+        } else {
+            builder.build()?;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     builder.build()?;
 
     Ok(())
@@ -104,13 +142,18 @@ mod tests {
 
     #[test]
     fn windows_window_config_uses_borderless_shadowed_chrome() {
-        let cfg = windows_window_config(macos_overlay_config());
-        assert!(!cfg.transparent);
-        assert!(!cfg.decorations);
-        assert!(cfg.shadow);
-        assert!(!cfg.hidden_title);
-        assert!(matches!(cfg.title_bar_style, TitleBarStyle::Visible));
-        assert!(cfg.traffic_light_position.is_none());
+        let opaque = windows_window_config(macos_overlay_config(), false);
+        assert!(!opaque.transparent);
+        assert!(!opaque.decorations);
+        assert!(opaque.shadow);
+        assert!(!opaque.hidden_title);
+        assert!(matches!(opaque.title_bar_style, TitleBarStyle::Visible));
+        assert!(opaque.traffic_light_position.is_none());
+
+        let mica = windows_window_config(macos_overlay_config(), true);
+        assert!(mica.transparent);
+        assert!(!mica.decorations);
+        assert!(mica.shadow);
     }
 
     #[test]

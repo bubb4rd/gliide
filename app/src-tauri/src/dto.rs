@@ -3564,6 +3564,19 @@ pub struct SyncRepoPreview {
     pub validation_error: Option<String>,
 }
 
+/// Live sync lifecycle state for the sidebar indicator and Settings → Sync (`docs/github-sync.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SyncLiveState {
+    Disconnected,
+    Idle,
+    Syncing,
+    Pending,
+    Offline,
+    Attention,
+}
+
 /// Current local GitHub sync status (token presence only; never returns the secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -3579,6 +3592,12 @@ pub struct SyncStatusView {
     pub html_url: Option<String>,
     pub last_synced_at: Option<String>,
     pub dirty: bool,
+    pub state: SyncLiveState,
+    pub pending_files: u32,
+    pub conflicts: Vec<SyncConflictView>,
+    pub error: Option<String>,
+    /// Monotonic counter bumped whenever a pull or merge writes to SQLite so open screens refresh live.
+    pub data_rev: u32,
 }
 
 /// One-time code returned when starting GitHub OAuth Device Flow.

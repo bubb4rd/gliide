@@ -859,3 +859,48 @@ async fn preview_and_fresh_pull_use_single_archive_request_for_large_repos() {
     assert_eq!(remote.fetch_counts(), (1, 0, 1));
     assert_eq!(export(&store).unwrap(), export(&fresh).unwrap());
 }
+
+#[tokio::test]
+async fn pending_count_and_table_write_hook_track_only_synced_changes() {
+    use std::sync::{Arc, Mutex};
+
+    let remote = MockRemote::default();
+    let store = sample_store();
+
+    // Disconnected store always reports 0 pending files.
+    assert_eq!(resume_sync::local_pending_count(&store).unwrap(), 0);
+
+    connect_new_repo(&store, &remote, "gliide-data", None)
+        .await
+        .unwrap();
+    assert_eq!(resume_sync::local_pending_count(&store).unwrap(), 0);
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&seen);
+    store.on_table_write(move |table| {
+        if resume_sync::is_synced_table(table) {
+            sink.lock().unwrap().push(table.to_owned());
+        }
+    });
+
+    // Editing a synced table notifies the hook and increments pending count.
+    let (_, mut bank) = store.bank().unwrap().unwrap();
+    bank.name = "Updated Name".into();
+    store.put_bank(&bank).unwrap();
+
+    assert!(seen.lock().unwrap().iter().any(|t| t == "bank_revs"));
+    assert_eq!(resume_sync::local_pending_count(&store).unwrap(), 1);
+
+    // Syncing clears pending count back to 0.
+    let synced = resume_sync::sync_now(&store, &remote, &BTreeMap::new(), "auto push")
+        .await
+        .unwrap();
+    assert!(matches!(synced, resume_sync::SyncOutcome::Pushed { .. }));
+    assert_eq!(resume_sync::local_pending_count(&store).unwrap(), 0);
+
+    // Unsynced tables are ignored by `is_synced_table`.
+    assert!(!resume_sync::is_synced_table("feed"));
+    assert!(!resume_sync::is_synced_table("usage"));
+    assert!(!resume_sync::is_synced_table("sync_state"));
+    assert!(!resume_sync::is_synced_table("sync_tree"));
+}

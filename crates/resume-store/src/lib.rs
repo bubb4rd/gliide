@@ -814,6 +814,16 @@ impl Store {
         &self.conn
     }
 
+    /// Registers a SQLite update hook invoked with the modified table name on every `INSERT`, `UPDATE`, or `DELETE`
+    /// committed through this connection. Used by automatic GitHub Sync to detect durable writes to synced tables.
+    pub fn on_table_write(&self, mut f: impl FnMut(&str) + Send + 'static) {
+        let _ = self
+            .conn
+            .update_hook(Some(move |_action, _db: &str, table: &str, _rowid| {
+                f(table);
+            }));
+    }
+
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
         // In memory, journal_mode stays `memory`; the answer doesn't matter.

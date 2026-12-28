@@ -17,17 +17,21 @@
   import { page } from "$app/state";
   import Archive from "@lucide/svelte/icons/archive";
   import CircleArrowDown from "@lucide/svelte/icons/circle-arrow-down";
+  import CloudCheck from "@lucide/svelte/icons/cloud-check";
+  import CloudOff from "@lucide/svelte/icons/cloud-off";
   import FileText from "@lucide/svelte/icons/file-text";
   import House from "@lucide/svelte/icons/house";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import MessageSquare from "@lucide/svelte/icons/message-square";
   import Palette from "@lucide/svelte/icons/palette";
   import Pin from "@lucide/svelte/icons/pin";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Rss from "@lucide/svelte/icons/rss";
   import Search from "@lucide/svelte/icons/search";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import {
     dismissWhatsNew,
     onClip,
@@ -281,6 +285,73 @@
       return `Downloading${u.progress === null ? "…" : ` ${Math.round(u.progress * 100)}%`}`;
     return `gliide ${u.available}`;
   });
+
+  /** Refresh feed settings/items too whenever a background sync pull updates SQLite. */
+  let lastFeedSyncRev = 0;
+  $effect(() => {
+    const rev = app.sync?.dataRev ?? 0;
+    if (rev > lastFeedSyncRev) {
+      if (lastFeedSyncRev > 0) void feed.refresh();
+      lastFeedSyncRev = rev;
+    }
+  });
+
+  /** GitHub private-repo sync indicator in the sidebar foot, shown only while a repo is connected. */
+  const syncLine = $derived.by(() => {
+    const s = app.sync;
+    if (!s || s.state === "disconnected" || !s.repoName) return null;
+    const repo = s.repoOwner ? `${s.repoOwner}/${s.repoName}` : s.repoName;
+    switch (s.state) {
+      case "syncing":
+        return {
+          icon: RefreshCw,
+          sub: s.repoName,
+          busy: "Syncing…",
+          status: null,
+          tip: `Syncing with ${repo}`,
+        };
+      case "attention": {
+        const isConflict = s.conflicts.length > 0;
+        const label = isConflict
+          ? `${s.conflicts.length} ${s.conflicts.length === 1 ? "conflict" : "conflicts"}`
+          : "Needs attention";
+        return {
+          icon: TriangleAlert,
+          sub: s.repoName,
+          busy: null,
+          status: { label, tone: (isConflict ? "warn" : "danger") as "warn" | "danger" },
+          tip: s.error ?? `Sync with ${repo} needs attention`,
+        };
+      }
+      case "offline":
+        return {
+          icon: CloudOff,
+          sub: s.repoName,
+          busy: null,
+          status: { label: "Offline", tone: "warn" as const },
+          tip: s.error ?? `Can’t reach GitHub right now; changes wait on this device`,
+        };
+      case "pending": {
+        const label = s.pendingFiles > 0 ? `${s.pendingFiles} pending` : "Pending";
+        return {
+          icon: RefreshCw,
+          sub: s.repoName,
+          busy: null,
+          status: { label, tone: "accent" as const },
+          tip: `${repo} · auto-syncing changes soon`,
+        };
+      }
+      case "idle":
+      default:
+        return {
+          icon: CloudCheck,
+          sub: s.repoName,
+          busy: null,
+          status: { label: "Synced", tone: "gain" as const },
+          tip: s.lastSyncedAt ? `${repo} · synced ${shortAge(s.lastSyncedAt)} ago` : `${repo} · up to date`,
+        };
+    }
+  });
 </script>
 
 <div class={["window", (shell.compact || bare || !ready) && "window--compact"]}>
@@ -427,6 +498,19 @@
             onclick={() => shell.openSettings()}>Settings</NavItem
           >
         </Nav>
+        {#if syncLine}
+          <NavItem
+            icon={syncLine.icon}
+            sub={syncLine.sub}
+            status={syncLine.status}
+            busy={syncLine.busy}
+            aria-haspopup="dialog"
+            onclick={() => shell.openSettings("sync")}
+            {@attach tip(syncLine.tip)}
+          >
+            GitHub sync
+          </NavItem>
+        {/if}
         {#if updateLine}
           <NavItem
             icon={CircleArrowDown}

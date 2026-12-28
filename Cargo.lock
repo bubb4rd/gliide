@@ -2266,6 +2266,8 @@ dependencies = [
  "url",
  "uuid",
  "window-vibrancy",
+ "windows",
+ "windows-registry",
 ]
 
 [[package]]

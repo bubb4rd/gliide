@@ -31,8 +31,11 @@ const TICK: Duration = Duration::from_secs(60);
 pub const WINDOW: TimeDelta = TimeDelta::minutes(15);
 /// A round's length when it isn't known.
 const DEFAULT_MINUTES: i64 = 60;
-/// System Settings → Notifications.
+/// OS notification settings URL (macOS System Settings or Windows Settings).
+#[cfg(target_os = "macos")]
 const SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+#[cfg(target_os = "windows")]
+const SETTINGS_URL: &str = "ms-settings:notifications";
 
 /// A banner to show: its request id (`day:<round>`), round and kind, and what it says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,14 +285,57 @@ fn clicked(handle: &AppHandle, banner_id: String) {
     });
 }
 
-/// System Settings → Notifications.
+/// OS notification settings (System Settings → Notifications on macOS; Settings → System → Notifications on Windows).
 pub fn open_settings(handle: &AppHandle) -> Result<()> {
-    use tauri_plugin_opener::OpenerExt;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
 
-    handle
-        .opener()
-        .open_url(SETTINGS_URL, None::<&str>)
-        .map_err(|e| crate::error::AppError::other(format!("Couldn’t open System Settings: {e}")))
+        let target = if cfg!(target_os = "macos") {
+            "System Settings"
+        } else {
+            "Windows Settings"
+        };
+        handle
+            .opener()
+            .open_url(SETTINGS_URL, None::<&str>)
+            .map_err(|e| crate::error::AppError::other(format!("Couldn’t open {target}: {e}")))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = handle;
+        Err(crate::error::AppError::other(
+            "Notification settings aren’t available on this platform.",
+        ))
+    }
+}
+
+/// Escapes XML special characters for WinRT toast payloads.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds the WinRT Toast XML payload for `b`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn toast_xml(b: &Banner) -> String {
+    format!(
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(&b.id()),
+        xml_escape(&b.title),
+        xml_escape(&b.body),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -472,22 +518,140 @@ mod mac {
 #[cfg(target_os = "macos")]
 use mac::show;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub use win::{permission, request, setup};
+#[cfg(target_os = "windows")]
+use win::show;
+
+#[cfg(target_os = "windows")]
+mod win {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+
+    use tauri::AppHandle;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        NotificationSetting, ToastNotification, ToastNotificationManager,
+    };
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::core::{HSTRING, IInspectable, Ref};
+
+    use super::{Banner, toast_xml};
+    use crate::dto::NotificationPermission;
+    use crate::state::{IDENTIFIER, lock};
+
+    /// Keep active toast handles alive so their `Activated` callbacks fire when the user clicks them.
+    const MAX_LIVE_TOASTS: usize = 32;
+    static HANDLE: OnceLock<AppHandle> = OnceLock::new();
+    static LIVE_TOASTS: Mutex<VecDeque<ToastNotification>> = Mutex::new(VecDeque::new());
+
+    /// Registers gliide's AppUserModelID in `HKCU` and on the current process so unpackaged Win32/NSIS builds can
+    /// send native WinRT Toast notifications with "gliide" as the sender name.
+    fn register_aumid() {
+        let aumid = HSTRING::from(IDENTIFIER);
+        // SAFETY: passing a valid null-terminated UTF-16 HSTRING.
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&aumid) };
+        let path = format!("Software\\Classes\\AppUserModelId\\{IDENTIFIER}");
+        if let Ok(key) = windows_registry::CURRENT_USER.create(&path) {
+            let _ = key.set_string("DisplayName", "gliide");
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let ico = dir.join("icons").join("icon.ico");
+                if ico.is_file() {
+                    let _ = key.set_string("IconUri", ico.to_string_lossy().as_ref());
+                }
+            }
+        }
+    }
+
+    pub fn setup(handle: &AppHandle) {
+        let _ = HANDLE.set(handle.clone());
+        register_aumid();
+    }
+
+    /// Reads whether Windows allows toast banners for gliide.
+    pub async fn permission() -> NotificationPermission {
+        tokio::task::spawn_blocking(|| {
+            register_aumid();
+            let aumid = HSTRING::from(IDENTIFIER);
+            let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&aumid) else {
+                return NotificationPermission::Unknown;
+            };
+            match notifier.Setting() {
+                Ok(NotificationSetting::Enabled) => NotificationPermission::Granted,
+                Ok(
+                    NotificationSetting::DisabledForApplication
+                    | NotificationSetting::DisabledForUser
+                    | NotificationSetting::DisabledByGroupPolicy
+                    | NotificationSetting::DisabledByManifest,
+                ) => NotificationPermission::Denied,
+                _ => NotificationPermission::Unknown,
+            }
+        })
+        .await
+        .unwrap_or(NotificationPermission::Unknown)
+    }
+
+    /// Windows desktop apps don't prompt on first use; register our AUMID and report current Windows permission.
+    pub async fn request() -> NotificationPermission {
+        permission().await
+    }
+
+    /// Shows `b` as a native Windows Toast notification; clicking it brings gliide forward and opens the round's job.
+    pub(super) async fn show(b: &Banner) -> std::result::Result<(), String> {
+        let xml = toast_xml(b);
+        let id = b.id();
+        tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            register_aumid();
+            let doc = XmlDocument::new().map_err(|e| e.to_string())?;
+            doc.LoadXml(&HSTRING::from(xml))
+                .map_err(|e| e.to_string())?;
+            let toast = ToastNotification::CreateToastNotification(&doc)
+                .map_err(|e| e.to_string())?;
+            let banner_id = id.clone();
+            let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(
+                move |_sender: Ref<ToastNotification>, _args: Ref<IInspectable>| {
+                    if let Some(handle) = HANDLE.get() {
+                        super::clicked(handle, banner_id.clone());
+                    }
+                    Ok(())
+                },
+            );
+            let _ = toast.Activated(&handler);
+            let aumid = HSTRING::from(IDENTIFIER);
+            let notifier = ToastNotificationManager::CreateToastNotifierWithId(&aumid)
+                .map_err(|e| e.to_string())?;
+            notifier.Show(&toast).map_err(|e| e.to_string())?;
+            let mut live = lock(&LIVE_TOASTS);
+            live.push_back(toast);
+            while live.len() > MAX_LIVE_TOASTS {
+                live.pop_front();
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub async fn permission() -> NotificationPermission {
     NotificationPermission::Unknown
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub async fn request() -> NotificationPermission {
     NotificationPermission::Unknown
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn setup(_handle: &AppHandle) {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn show(_b: &Banner) -> std::result::Result<(), String> {
-    Err("banners are macOS only".to_owned())
+    Err("banners are only supported on macOS and Windows".to_owned())
 }
 
 #[cfg(test)]
@@ -828,5 +992,19 @@ mod tests {
             text(Notified::Hour, "Hooli", "other", "", None).0,
             "Hooli · Interview"
         );
+    }
+
+    #[test]
+    fn windows_toast_xml_escapes_special_characters() {
+        let banner = super::Banner {
+            round: "r1".into(),
+            kind: Notified::Day,
+            title: "A & B <Corp>".into(),
+            body: "Round \"1\" at 2:00 PM — don't miss it".into(),
+        };
+        let xml = super::toast_xml(&banner);
+        assert!(xml.contains(r#"launch="day:r1""#));
+        assert!(xml.contains("<text>A &amp; B &lt;Corp&gt;</text>"));
+        assert!(xml.contains("<text>Round &quot;1&quot; at 2:00 PM — don&apos;t miss it</text>"));
     }
 }

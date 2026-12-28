@@ -54,7 +54,7 @@
     type Theme,
   } from "$lib/api";
   import type { KeyBindings } from "$lib/keys";
-  import { deviceLabel, isMac, osLabel } from "$lib/platform";
+  import { deviceLabel, isMac, isWindows, osLabel } from "$lib/platform";
   import { app } from "$lib/stores/app.svelte";
   import { benchmark } from "$lib/stores/benchmark.svelte";
   import { feed } from "$lib/stores/feed.svelte";
@@ -98,6 +98,9 @@
 
   const s = $derived(app.settings);
 
+  const hasNativeNotifications = isMac || isWindows;
+  const hasBackgroundFeed = isMac || isWindows;
+
   // ── The panes, and the search over them ──
   /** Each pane: its name, its icon, and the words of the settings it holds, for the search. */
   const PANES: { id: SettingsPane; label: string; icon: typeof Bot; terms: string }[] = [
@@ -128,7 +131,9 @@
       icon: Rss,
       terms: isMac
         ? "pull new postings while gliide is closed background launchd login items check against masters seniority employment category countries visa clearance place daily checks fit threshold"
-        : "pull new postings check against masters seniority employment category countries visa clearance place daily checks fit threshold",
+        : isWindows
+          ? "pull new postings while gliide is closed background task scheduler check against masters seniority employment category countries visa clearance place daily checks fit threshold"
+          : "pull new postings check against masters seniority employment category countries visa clearance place daily checks fit threshold",
     },
     {
       id: "sources",
@@ -143,13 +148,13 @@
       icon: RefreshCw,
       terms: "github private repo repository backup restore sync token keychain credentials push pull merge disconnect",
     },
-    ...(isMac
+    ...(hasNativeNotifications
       ? [
           {
             id: "notifications" as SettingsPane,
             label: "Notifications",
             icon: Bell,
-            terms: "interviews day before hour before debrief banners macos",
+            terms: "interviews day before hour before debrief banners notifications toast macos windows",
           },
         ]
       : []),
@@ -204,7 +209,7 @@
       (v) => (feedView = v),
       (e) => console.error(`feed settings: ${appError(e).message}`),
     );
-    if (isMac) readPermission();
+    if (hasNativeNotifications) readPermission();
   });
 
   // ── Feed & Sources ──
@@ -292,7 +297,7 @@
 
   /** What macOS says of the pull while gliide is closed: read again on focus, as you may have allowed it meanwhile. */
   function readBackground() {
-    if (!isMac || pane !== "feed" || !feedView) return;
+    if (!hasBackgroundFeed || pane !== "feed" || !feedView) return;
     feedSettings().then(
       (v) => {
         if (feedView) feedView.background = v.background;
@@ -407,7 +412,7 @@
   });
 
   function readPermission() {
-    if (!isMac) return;
+    if (!hasNativeNotifications) return;
     notificationPermission().then(
       (p) => (permission = p),
       (e) => console.error(`notification permission: ${appError(e).message}`),
@@ -497,7 +502,7 @@
 <!-- What macOS allows can change in System Settings while gliide is away. -->
 <svelte:window
   onfocus={() => {
-    if (isMac) readPermission();
+    if (hasNativeNotifications) readPermission();
     readBackground();
   }}
 />
@@ -761,10 +766,10 @@
         </p>
         <Sync />
       {:else if pane === "notifications"}
-        {#if !isMac}
+        {#if !hasNativeNotifications}
           <p class="lede">Round notifications aren’t available on {osLabel} yet. Up next still shows every round.</p>
         {:else}
-        <p class="lede">Banners from macOS, only for what you turn on.</p>
+        <p class="lede">Banners from {osLabel}, only for what you turn on.</p>
         {#if notify}
           <Card pad>
             <div class="card">
@@ -806,27 +811,31 @@
               <li class="notify-row">
                 {#if !notify.interviews}
                   <p class="notify-foot">
-                    Nothing is on yet. Turn on asks macOS once for permission; Day before and Hour before start on.
+                    {isMac
+                      ? "Nothing is on yet. Turn on asks macOS once for permission; Day before and Hour before start on."
+                      : "Nothing is on yet. Day before and Hour before start on when you turn reminders on."}
                   </p>
                 {:else if blocked}
                   <div class="notice">
                     <Icon icon={BellOff} />
                     <p class="notice__text">
-                      <span class="notify-name">macOS doesn’t allow gliide’s banners</span>
+                      <span class="notify-name">{osLabel} doesn’t allow gliide’s banners</span>
                       <span class="notify-sub">
-                        Turned off in System Settings → Notifications. Up next still shows every round.
+                        {isMac
+                          ? "Turned off in System Settings → Notifications. Up next still shows every round."
+                          : "Turned off in Settings → System → Notifications. Up next still shows every round."}
                       </span>
                     </p>
                   </div>
-                  <Button size="sm" icon={ExternalLink} onclick={openMacSettings}>Open macOS settings</Button>
+                  <Button size="sm" icon={ExternalLink} onclick={openMacSettings}>Open {osLabel} settings</Button>
                 {:else}
                   <p class="notify-foot">
                     {permission === "granted"
-                      ? "macOS allows banners from gliide."
-                      : "macOS hasn’t said yet whether gliide may show banners."}
+                      ? `${osLabel} allows banners from gliide.`
+                      : `${osLabel} hasn’t said yet whether gliide may show banners.`}
                     They fire while gliide is open; Up next shows anything you missed.
                   </p>
-                  <Button variant="ghost" size="sm" icon={ExternalLink} onclick={openMacSettings}>macOS settings</Button>
+                  <Button variant="ghost" size="sm" icon={ExternalLink} onclick={openMacSettings}>{osLabel} settings</Button>
                 {/if}
               </li>
             </ul>

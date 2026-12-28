@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 pub use engine::{
     ConnectResult, PullOutcome, PushOutcome, RepoKind, RepoPreview, RepoProbe, SyncOutcome,
-    connect_existing_repo, connect_new_repo, ensure_private, inspect_repo, preview_repo,
-    pull_restore, pull_restore_selected, push_backup, sync_now,
+    connect_existing_repo, connect_new_repo, ensure_private, inspect_repo, is_synced_table,
+    local_pending_count, preview_repo, pull_restore, pull_restore_selected, push_backup, sync_now,
 };
 pub use format::{
     BackupManifest, FORMAT_VERSION, ImportMode, ImportReport, ImportSelection, LogoIndex, LogoMeta,

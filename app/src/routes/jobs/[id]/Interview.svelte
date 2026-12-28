@@ -55,7 +55,7 @@
     type SentLine,
   } from "$lib/api";
   import { bindKeys } from "$lib/keys";
-  import { fmtKbd, isMac, isModKey } from "$lib/platform";
+  import { fmtKbd, isMac, isModKey, isWindows, osLabel } from "$lib/platform";
   import { awaitingDebrief, endsAt, kindLabel, ROUND_KINDS, roundLine, when } from "$lib/rounds";
   import { app } from "$lib/stores/app.svelte";
   import {
@@ -218,7 +218,10 @@
   // ── Reminders, offered once under the first round you add (the round you added) ──
   let offering = $state<Round | null>(null);
   const offerable = $derived(
-    isMac && app.settings !== null && !app.settings.notifications.offered && !app.settings.notifications.interviews,
+    (isMac || isWindows) &&
+      app.settings !== null &&
+      !app.settings.notifications.offered &&
+      !app.settings.notifications.interviews,
   );
 
   async function turnOn() {
@@ -249,8 +252,8 @@
       });
       offering = null;
       if (permission === "denied") {
-        toast("Reminders are on, but macOS doesn’t allow gliide’s banners", {
-          action: { label: "Open macOS settings", run: () => void openNotificationSettings() },
+        toast(`Reminders are on, but ${osLabel} doesn’t allow gliide’s banners`, {
+          action: { label: `Open ${osLabel} settings`, run: () => void openNotificationSettings() },
         });
       } else {
         toast("Reminders on: the day before and an hour before");
@@ -990,7 +993,9 @@
           <Icon icon={Bell} size={16} />
           <div class="offer__text">
             <p class="offer__title">Remind you the day before and an hour before?</p>
-            <p class="meta">macOS asks once. Settings can change it later.</p>
+            <p class="meta">
+              {isMac ? "macOS asks once. Settings can change it later." : "Settings can change it later."}
+            </p>
           </div>
           <div class="offer__actions">
             <Button variant="ghost" size="sm" onclick={() => void notNow()}>Not now</Button>

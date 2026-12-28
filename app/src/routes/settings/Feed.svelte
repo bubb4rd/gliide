@@ -7,7 +7,7 @@
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import { openLoginItems, type FeedSettingsDto, type FeedSettingsView } from "$lib/api";
   import { CATEGORY, COUNTRIES, EMPLOYMENT, SENIORITY, countryName } from "$lib/feed";
-  import { isMac } from "$lib/platform";
+  import { isMac, isWindows } from "$lib/platform";
   import { Badge, Button, Card, Chip, Input, Menu, Switch, tip, toast } from "$lib/ui";
 
   interface Props {
@@ -35,15 +35,27 @@
     drafts.threshold = String(fs.threshold);
   });
 
+  const supportsBackground = isMac || isWindows;
   const heldBack = $derived(feedView.background === "requiresApproval" && !!fs.background);
   const backgroundPossible = $derived(!["unbundled", "unsupported", "notFound"].includes(feedView.background));
   const backgroundLine = $derived.by(() => {
     const status = feedView.background;
     if (status === "unbundled") return "Only gliide installed as an app can pull while closed; this build runs outside one.";
-    if (status === "unsupported") return "Pulling while gliide is closed needs macOS 13 or later.";
+    if (status === "unsupported") {
+      return isWindows
+        ? "Windows Task Scheduler isn’t available on this PC."
+        : "Pulling while gliide is closed needs macOS 13 or later.";
+    }
     if (status === "notFound") return "This copy of gliide can’t pull while closed. Install the latest release again.";
-    if (heldBack) return "macOS is holding it back. Allow gliide in System Settings → General → Login Items.";
-    return `Every ${fs.everyHours} ${fs.everyHours === 1 ? "hour" : "hours"} macOS opens gliide without a window to pull and check.`;
+    if (heldBack) {
+      return isWindows
+        ? "Windows Task Scheduler has this task disabled. Re-enable gliide-feed-pull in Task Scheduler."
+        : "macOS is holding it back. Allow gliide in System Settings → General → Login Items.";
+    }
+    const every = `${fs.everyHours} ${fs.everyHours === 1 ? "hour" : "hours"}`;
+    return isWindows
+      ? `Every ${every} Windows Task Scheduler runs gliide in the background to pull and check.`
+      : `Every ${every} macOS opens gliide without a window to pull and check.`;
   });
 
   const years = $derived(
@@ -146,7 +158,7 @@
           <Switch checked={fs.enabled} label="Pull new postings" onchange={(on) => void saveFeed({ enabled: on })} />
         </div>
 
-        {#if isMac}
+        {#if supportsBackground}
           <div class="mac-row">
             <div class="mac-row__copy">
               <span class="row-title">Pull while gliide is closed</span>
@@ -154,7 +166,9 @@
             </div>
             <div class="mac-row__end">
               {#if heldBack}
-                <Button size="sm" icon={ExternalLink} onclick={openLogin}>Open Login Items</Button>
+                <Button size="sm" icon={ExternalLink} onclick={openLogin}>
+                  {isWindows ? "Open Task Scheduler" : "Open Login Items"}
+                </Button>
               {/if}
               <Switch
                 checked={fs.background}

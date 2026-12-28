@@ -31,7 +31,7 @@
     /** A second line under the label. */
     sub?: string;
     /** At the end of the second line: `Applied` with an accent dot. Tones as `Badge`'s. */
-    status?: { label: string; tone: "neutral" | "accent" | "gain" | "danger" } | null;
+    status?: { label: string; tone: "neutral" | "accent" | "gain" | "warn" | "danger" } | null;
     /** A model call running for it, by its stage word ("Suggesting…"): shown in place of `status`. */
     busy?: string | null;
     quiet?: boolean;
@@ -183,6 +183,9 @@
   }
   .dot--gain {
     background: var(--gain);
+  }
+  .dot--warn {
+    background: var(--warn);
   }
   .dot--danger {
     background: var(--danger);

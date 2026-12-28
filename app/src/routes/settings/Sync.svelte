@@ -3,7 +3,7 @@
   two-way sync across devices. Tokens live only in the OS keychain; public repos are always refused.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import ArrowUpToLine from "@lucide/svelte/icons/arrow-up-to-line";
   import Download from "@lucide/svelte/icons/download";
@@ -28,20 +28,45 @@
   import { feed } from "$lib/stores/feed.svelte";
   import { Badge, Button, Card, Icon, Segmented, toast } from "$lib/ui";
 
-  let status = $state<SyncStatusView | null>(null);
-  let loading = $state(true);
+  let status = $state<SyncStatusView | null>(app.sync);
+  let loading = $state(app.sync === null);
   let busy = $state<"sync" | "push" | "disconnect" | null>(null);
   let showSplit = $state(false);
-  let error = $state<string | null>(null);
-  let conflicts = $state<SyncConflictView[]>([]);
-  let choices = $state<Record<string, SyncConflictChoice>>({});
+  let error = $state<string | null>(app.sync?.error ?? null);
+  let conflicts = $state<SyncConflictView[]>(app.sync?.conflicts ?? []);
+  let choices = $state<Record<string, SyncConflictChoice>>(
+    Object.fromEntries((app.sync?.conflicts ?? []).map((c) => [c.path, "keep-local" as SyncConflictChoice])),
+  );
 
   const connected = $derived(!!status?.hasToken && !!status?.repoOwner && !!status?.repoName);
   const hasLocalData = $derived(!!app.library?.bank || app.applications.length > 0);
 
+  // Stay in sync with live background sync updates (launch/focus pull, debounced auto-push, conflicts).
+  $effect(() => {
+    const live = app.sync;
+    if (!live) return;
+    status = live;
+    loading = false;
+    if (busy === null) {
+      error = live.error;
+      if (live.conflicts.length > 0) {
+        conflicts = live.conflicts;
+        const prevChoices = untrack(() => choices);
+        const next: Record<string, SyncConflictChoice> = {};
+        for (const c of live.conflicts) next[c.path] = prevChoices[c.path] ?? "keep-local";
+        choices = next;
+      } else if (untrack(() => conflicts.length) > 0 && live.state !== "attention") {
+        conflicts = [];
+        choices = {};
+      }
+    }
+  });
+
   onMount(async () => {
     try {
-      status = await syncStatus();
+      const fresh = await syncStatus();
+      status = fresh;
+      app.putSyncStatus(fresh);
     } catch (e) {
       error = appError(e).message;
     } finally {
@@ -172,7 +197,15 @@
             </div>
             <p class="repo-sub">
               {#if status.login}@{status.login} · {/if}{status.branch ?? "main"} · {relativeTime(status.lastSyncedAt)}
-              {#if status.dirty} · Unsynced changes{/if}
+              {#if status.state === "syncing"}
+                · Syncing…
+              {:else if status.pendingFiles > 0}
+                · {status.pendingFiles} {status.pendingFiles === 1 ? "file" : "files"} pending (auto-syncing)
+              {:else if status.dirty}
+                · Unsynced changes
+              {:else if status.state === "offline"}
+                · Offline
+              {/if}
             </p>
           </div>
           {#if status.htmlUrl}
@@ -183,13 +216,24 @@
         </div>
 
         <div class="actions">
-          <Button variant="primary" size="sm" icon={RefreshCw} disabled={busy !== null} onclick={() => void handleSyncNow(false)}>
-            {busy === "sync" ? "Syncing…" : "Sync now"}
+          <Button
+            variant="primary"
+            size="sm"
+            icon={RefreshCw}
+            disabled={busy !== null || status.state === "syncing"}
+            onclick={() => void handleSyncNow(false)}
+          >
+            {busy === "sync" || status.state === "syncing" ? "Syncing…" : "Sync now"}
           </Button>
-          <Button size="sm" icon={ArrowUpToLine} disabled={busy !== null} onclick={handlePush}>
+          <Button
+            size="sm"
+            icon={ArrowUpToLine}
+            disabled={busy !== null || status.state === "syncing"}
+            onclick={handlePush}
+          >
             {busy === "push" ? "Backing up…" : "Push backup"}
           </Button>
-          <Button size="sm" icon={Download} disabled={busy !== null} onclick={() => (showSplit = true)}>
+          <Button size="sm" icon={Download} disabled={busy !== null || status.state === "syncing"} onclick={() => (showSplit = true)}>
             Restore or change repo…
           </Button>
         </div>

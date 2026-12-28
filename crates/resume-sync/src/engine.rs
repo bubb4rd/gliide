@@ -702,7 +702,6 @@ async fn sync_once<R: Remote>(
     message: &str,
 ) -> Result<SyncOutcome, SyncError> {
     let mut state = load_sync_state(store.conn())?.ok_or(SyncError::NotConnected)?;
-    ensure_private(remote, &state.repo_owner, &state.repo_name).await?;
 
     let repo = repo_ref(&state);
     let local_snap = format::export(store)?;
@@ -714,29 +713,57 @@ async fn sync_once<R: Remote>(
     let local_changed =
         state.remote_head_sha.is_none() || !snapshot_matches_tree(&local_hashes, &prev_tree);
 
-    let head = remote
-        .check_head(&repo, (!local_changed).then_some(state.etag.as_deref()).flatten())
-        .await?;
+    // When local has no uncommitted changes, probe the remote ref with ETag (`If-None-Match`) first so a `304 Not
+    // Modified` check on launch or window focus costs zero primary rate limit and skips an extra `repo_info` GET.
+    if !local_changed {
+        let head = remote.check_head(&repo, state.etag.as_deref()).await?;
+        match head {
+            HeadCheck::NotModified => return Ok(SyncOutcome::UpToDate),
+            HeadCheck::EmptyRepo => {
+                ensure_private(remote, &state.repo_owner, &state.repo_name).await?;
+                return match push_backup(store, remote, message).await? {
+                    PushOutcome::UpToDate => Ok(SyncOutcome::UpToDate),
+                    PushOutcome::Pushed {
+                        commit_sha,
+                        blobs_uploaded,
+                        files_deleted,
+                    } => Ok(SyncOutcome::Pushed {
+                        commit_sha,
+                        blobs_uploaded,
+                        files_deleted,
+                    }),
+                };
+            }
+            HeadCheck::Head { commit_sha, etag } => {
+                if state.remote_head_sha.as_deref() == Some(commit_sha.as_str()) {
+                    if etag.is_some() && state.etag != etag {
+                        state.etag = etag;
+                        save_sync_state(store.conn(), &state)?;
+                    }
+                    return Ok(SyncOutcome::UpToDate);
+                }
+                ensure_private(remote, &state.repo_owner, &state.repo_name).await?;
+                return match pull_restore(store, remote, ImportMode::Replace).await? {
+                    PullOutcome::UpToDate | PullOutcome::EmptyRemote => Ok(SyncOutcome::UpToDate),
+                    PullOutcome::Applied {
+                        commit_sha,
+                        blobs_downloaded,
+                        report,
+                    } => Ok(SyncOutcome::Pulled {
+                        commit_sha,
+                        blobs_downloaded,
+                        report,
+                    }),
+                };
+            }
+        }
+    }
+
+    ensure_private(remote, &state.repo_owner, &state.repo_name).await?;
+    let head = remote.check_head(&repo, None).await?;
 
     let (remote_commit_sha, remote_etag) = match head {
-        HeadCheck::NotModified => {
-            if !local_changed {
-                return Ok(SyncOutcome::UpToDate);
-            }
-            return match push_backup(store, remote, message).await? {
-                PushOutcome::UpToDate => Ok(SyncOutcome::UpToDate),
-                PushOutcome::Pushed {
-                    commit_sha,
-                    blobs_uploaded,
-                    files_deleted,
-                } => Ok(SyncOutcome::Pushed {
-                    commit_sha,
-                    blobs_uploaded,
-                    files_deleted,
-                }),
-            };
-        }
-        HeadCheck::EmptyRepo => {
+        HeadCheck::NotModified | HeadCheck::EmptyRepo => {
             return match push_backup(store, remote, message).await? {
                 PushOutcome::UpToDate => Ok(SyncOutcome::UpToDate),
                 PushOutcome::Pushed {
@@ -755,17 +782,8 @@ async fn sync_once<R: Remote>(
 
     let remote_changed = state.remote_head_sha.as_deref() != Some(remote_commit_sha.as_str());
 
-    // Case 1: neither side changed.
-    if !remote_changed && !local_changed {
-        if remote_etag.is_some() && state.etag != remote_etag {
-            state.etag = remote_etag;
-            save_sync_state(store.conn(), &state)?;
-        }
-        return Ok(SyncOutcome::UpToDate);
-    }
-
     // Case 2: only local changed -> direct fast-forward push.
-    if !remote_changed && local_changed {
+    if !remote_changed {
         return match push_backup(store, remote, message).await? {
             PushOutcome::UpToDate => Ok(SyncOutcome::UpToDate),
             PushOutcome::Pushed {
@@ -776,22 +794,6 @@ async fn sync_once<R: Remote>(
                 commit_sha,
                 blobs_uploaded,
                 files_deleted,
-            }),
-        };
-    }
-
-    // Case 3: only remote changed -> direct fast-forward pull.
-    if remote_changed && !local_changed {
-        return match pull_restore(store, remote, ImportMode::Replace).await? {
-            PullOutcome::UpToDate | PullOutcome::EmptyRemote => Ok(SyncOutcome::UpToDate),
-            PullOutcome::Applied {
-                commit_sha,
-                blobs_downloaded,
-                report,
-            } => Ok(SyncOutcome::Pulled {
-                commit_sha,
-                blobs_downloaded,
-                report,
             }),
         };
     }
@@ -966,6 +968,62 @@ async fn sync_once<R: Remote>(
         auto_merged,
         report,
     })
+}
+
+/// Counts how many synced repository files differ locally from the last-synced `sync_tree` (added, modified, or
+/// deleted). Returns `0` when sync is not connected or when local data matches `sync_tree`.
+pub fn local_pending_count(store: &Store) -> Result<usize, SyncError> {
+    let Some(_state) = load_sync_state(store.conn())? else {
+        return Ok(0);
+    };
+    let local_snap = format::export(store)?;
+    let prev_tree = load_sync_tree(store.conn())?;
+    let mut changed = 0usize;
+    for (path, bytes) in &local_snap {
+        let hash = content_hash(bytes);
+        if prev_tree
+            .get(path)
+            .is_none_or(|prev| prev.content_hash != hash)
+        {
+            changed += 1;
+        }
+    }
+    for old_path in prev_tree.keys() {
+        if !local_snap.contains_key(old_path) {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Returns true when `table` is a SQLite table whose rows project into the synced GitHub repository.
+/// Excludes local caches (`feed`, `places`, `digs`, `notified`, `usage`, `bench_runs`, `change_outcomes`) and sync
+/// metadata (`sync_state`, `sync_tree`).
+pub fn is_synced_table(table: &str) -> bool {
+    matches!(
+        table,
+        "bank_revs"
+            | "masters"
+            | "master_revs"
+            | "stories"
+            | "applications"
+            | "status_changes"
+            | "rounds"
+            | "preps"
+            | "debriefs"
+            | "covers"
+            | "postings"
+            | "requirements"
+            | "analyses"
+            | "draft_events"
+            | "companies"
+            | "logo_lookups"
+            | "practice"
+            | "live_runs"
+            | "live_turns"
+            | "dig_answers"
+            | "settings"
+    )
 }
 
 fn repo_ref(state: &SyncState) -> RepoRef {

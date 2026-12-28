@@ -2896,6 +2896,14 @@
                 {#snippet trailing()}<ScoreBar bar={false} projected={61} />{/snippet}
                 Busy: a model call running for it
               </NavItem>
+              <NavItem
+                icon={SlidersHorizontal}
+                sub="gliide-data"
+                status={{ label: "Offline", tone: "warn" }}
+                onclick={() => openSheet()}
+              >
+                GitHub sync
+              </NavItem>
             </Nav>
           </div>
           <KeyFooter keys={reviewKeys} />

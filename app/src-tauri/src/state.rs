@@ -24,13 +24,14 @@ use crate::benchmark::BenchRun;
 use crate::dto::{
     AgentsSettings, Backdrop, BenchRunStatus, ErrorKind, ExtensionSettings, Feature, FeedStatus,
     JobRow, Mode, Notifications, ProfileClipEvent, Progress, Routes, Settings, Stage, StartupKind,
-    StartupProblem, Theme,
+    StartupProblem, SyncStatusView, Theme,
 };
 use crate::error::{AppError, Result};
 use crate::export;
 use crate::feed::FeedRun;
 use crate::import::Pending;
 use crate::review::Review;
+use crate::sync::SyncLive;
 use crate::usage::Metered;
 
 /// The store file inside the app's data folder.
@@ -61,6 +62,8 @@ pub enum Event<'a> {
     ProfileClip(&'a ProfileClipEvent),
     /// `logos`: one or more company logos were fetched or synced into the local store.
     Logos,
+    /// `sync`: GitHub sync status changed (idle, syncing, pending, offline, or needs attention).
+    Sync(&'a SyncStatusView),
 }
 
 /// How the app tells the UI (Tauri's events; a no-op or a log without the webview).
@@ -96,6 +99,10 @@ pub struct App {
     pub store_path: Option<PathBuf>,
     /// Serializes GitHub sync operations so two pulls/pushes never race.
     pub sync_lane: tokio::sync::Mutex<()>,
+    /// Live runtime status for automatic GitHub sync (`sync.rs`).
+    pub sync_live: Mutex<SyncLive>,
+    /// Signalled by SQLite's update hook whenever a synced table receives a write.
+    pub sync_notify: Arc<tokio::sync::Notify>,
     /// Direct first-party `logoUrl` hints captured from the browser extension for postings whose company name isn't
     /// known until Extract runs (e.g. LinkedIn clips), keyed by `posting_id`.
     pub pending_logo_urls: Mutex<HashMap<String, String>>,
@@ -173,6 +180,7 @@ impl App {
         let settings = store
             .setting::<Settings>(SETTINGS)?
             .unwrap_or_else(default_settings);
+        let sync_notify = Arc::new(tokio::sync::Notify::new());
         let app = Self {
             store: Mutex::new(store),
             settings: Mutex::new(settings),
@@ -188,11 +196,18 @@ impl App {
             feed_lock: None,
             store_path: None,
             sync_lane: tokio::sync::Mutex::new(()),
+            sync_live: Mutex::new(SyncLive::default()),
+            sync_notify: Arc::clone(&sync_notify),
             pending_logo_urls: Mutex::new(HashMap::new()),
             benchmark: Mutex::new(BenchRun::default()),
             emit,
         };
         let _ = export::import_applications_csv(&app);
+        lock(&app.store).on_table_write(move |table| {
+            if resume_sync::is_synced_table(table) {
+                sync_notify.notify_one();
+            }
+        });
         Ok(app)
     }
 

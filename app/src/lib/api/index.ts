@@ -295,6 +295,7 @@ export type * from "./bindings/SyncDevicePollState";
 export type * from "./bindings/SyncDeviceStart";
 export type * from "./bindings/SyncImportReport";
 export type * from "./bindings/SyncImportSelection";
+export type * from "./bindings/SyncLiveState";
 export type * from "./bindings/SyncNowOutcome";
 export type * from "./bindings/SyncNowResult";
 export type * from "./bindings/SyncRepoKind";
@@ -761,3 +762,6 @@ export const onProfileClip = (handler: (ev: ProfileClipEvent) => void): Promise<
   listen<ProfileClipEvent>("profile-clip", (e) => handler(e.payload));
 /** Event `logos`: one or more company logos were fetched or synced into the local store. */
 export const onLogos = (handler: () => void): Promise<UnlistenFn> => listen<void>("logos", () => handler());
+/** Event `sync`: GitHub sync lifecycle state changed (idle, syncing, pending, offline, or attention). */
+export const onSync = (handler: (s: SyncStatusView) => void): Promise<UnlistenFn> =>
+  listen<SyncStatusView>("sync", (e) => handler(e.payload));

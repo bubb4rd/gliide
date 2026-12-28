@@ -40,9 +40,10 @@ pub mod whats_new;
 mod view;
 mod window;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::state::{App, Event};
 
@@ -77,6 +78,7 @@ pub fn run() {
                     Event::Clip(j) => handle.emit("clip", j),
                     Event::ProfileClip(p) => handle.emit("profile-clip", p),
                     Event::Logos => handle.emit("logos", ()),
+                    Event::Sync(s) => handle.emit("sync", s),
                 };
             });
             let state = match App::open(&dir, emit) {
@@ -87,6 +89,7 @@ pub fn run() {
             std::thread::spawn(move || warm.warm());
             tauri::async_runtime::spawn(feed::schedule(Arc::clone(&state)));
             tauri::async_runtime::spawn(logo::fetch_logos(Arc::clone(&state)));
+            tauri::async_runtime::spawn(sync::schedule(Arc::clone(&state)));
             let bridge = Arc::new(clip::ClipBridge::new(app.package_info().version.to_string()));
             let bridge_boot = Arc::clone(&bridge);
             let bridge_app = Arc::clone(&state);
@@ -261,8 +264,32 @@ pub fn run() {
             commands::sync_now,
             commands::sync_disconnect,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running gliide");
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(true) = event
+                && let Some(app) = window.app_handle().try_state::<Arc<App>>()
+            {
+                let app = Arc::clone(&app);
+                tauri::async_runtime::spawn(sync::on_focus(app));
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building gliide")
+        .run(|handle, event| {
+            static EXITING: AtomicBool = AtomicBool::new(false);
+            if let RunEvent::ExitRequested { api, .. } = event
+                && let Some(app) = handle.try_state::<Arc<App>>()
+                && sync::has_pending_quit_flush(&app)
+                && !EXITING.swap(true, Ordering::SeqCst)
+            {
+                api.prevent_exit();
+                let app = Arc::clone(&app);
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    sync::flush_on_quit(app).await;
+                    handle.exit(0);
+                });
+            }
+        });
 }
 
 /// The data couldn't be opened: the window opens on the Startup screen alone (why, and what fixes it: Update gliide,

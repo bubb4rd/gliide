@@ -18,6 +18,7 @@ import {
   models as servedModels,
   onLogos,
   onProgress,
+  onSync,
   onUpdate,
   restoreRounds,
   running,
@@ -25,6 +26,7 @@ import {
   setSettings,
   setStatus as saveStatus,
   setUrl,
+  syncStatus,
   updateStatus,
   type Agent,
   type AgentStatus,
@@ -36,6 +38,7 @@ import {
   type Role,
   type LogoRow,
   type Settings,
+  type SyncStatusView,
   type UpdateStatus,
 } from "$lib/api";
 import { AGENT_LIST, AGENTS, ROLES, type AgentInfo, type PresetRoutes } from "$lib/agents";
@@ -101,6 +104,9 @@ class AppStore {
   calls = $state<Progress[]>([]);
   /** Updates: this build's version, a newer release once a check found one, a check or install running. */
   update = $state<UpdateStatus | null>(null);
+  /** GitHub private-repo sync status (updated live by the `sync` event). */
+  sync = $state<SyncStatusView | null>(null);
+  #lastSyncDataRev = 0;
   /** Postings deleted while their Undo is still offered: out of every list, still in the store. */
   #deleting = new Set<string>();
 
@@ -366,7 +372,7 @@ class AppStore {
     return modelName(served);
   }
 
-  /** Keeps `calls`, `update`, and fetched/synced `logos` current until the returned function runs. */
+  /** Keeps `calls`, `update`, `sync`, and fetched/synced `logos` current until the returned function runs. */
   async listen(): Promise<() => void> {
     let stops: (() => void)[];
     try {
@@ -374,15 +380,44 @@ class AppStore {
         onProgress((calls) => (this.calls = calls)),
         onUpdate((status) => (this.update = status)),
         onLogos(() => void this.refreshLogos()),
+        onSync((status) => this.#applySyncStatus(status)),
       ]);
     } catch (e) {
       console.error(`events: ${appError(e).message}`);
       return () => {};
     }
-    const [now, update] = await Promise.all([attempt("running", running), attempt("update status", updateStatus)]);
+    const [now, update, sync] = await Promise.all([
+      attempt("running", running),
+      attempt("update status", updateStatus),
+      attempt("sync status", syncStatus),
+    ]);
     if (now) this.calls = now;
     if (update) this.update = update;
+    if (sync) {
+      this.#lastSyncDataRev = sync.dataRev;
+      this.sync = sync;
+    }
     return () => stops.forEach((stop) => stop());
+  }
+
+  /** Applies a live `SyncStatusView` update, refreshing local stores whenever a background pull/merge wrote data. */
+  putSyncStatus(status: SyncStatusView) {
+    this.#applySyncStatus(status);
+  }
+
+  #applySyncStatus(status: SyncStatusView) {
+    const pulled = status.dataRev > this.#lastSyncDataRev;
+    this.#lastSyncDataRev = status.dataRev;
+    this.sync = status;
+    if (pulled) {
+      void Promise.all([
+        this.loadSettings(),
+        this.refreshLibrary(),
+        this.refreshJobs(),
+        this.refreshApplications(),
+        this.refreshLogos(),
+      ]);
+    }
   }
 
   async loadSettings() {

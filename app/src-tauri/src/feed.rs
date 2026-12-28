@@ -1149,7 +1149,7 @@ pub fn set_feed_settings(app: &App, dto: FeedSettingsDto) -> Result<FeedSettings
     {
         return Err(AppError::missing("This master was deleted; choose another"));
     }
-    crate::background::set(s.enabled && s.background)?;
+    crate::background::set(s.enabled && s.background, u32::from(s.every_hours))?;
     lock(&app.store).put_setting(SETTINGS, &s)?;
     {
         let mut run = lock(&app.feed);

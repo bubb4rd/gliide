@@ -242,8 +242,8 @@ Pure Rust, testable offline against an in-memory mock `Remote` trait (no GitHub 
 
 ### Rollout Phases
 
-| Phase | Scope | Exit criteria |
-|---|---|---|
-| **S1: Projection + Local Snapshot** | `resume-sync` format/import/validation + `sync_state` schema; unit tests proving lossless round-trip of a populated `Store` (all synced tables) | `export -> fresh Store -> import -> export` is byte-identical |
-| **S2: Backup & Restore** | GitHub API client (`Remote`), `private == true` guardrail, Device Flow + PAT in Keychain, create/link repo, push & fresh-machine restore (Settings -> Sync and `/welcome` Experience step) | Full backup from Mac A -> clean restore onto Mac B (or Windows) during `/welcome` or Settings works end-to-end |
-| **S3: Two-Way Sync & Human Edits** | Three-way merge, structural `Bank` merge, deletions, debounced auto-push, launch/focus pull, conflict UI, human-edit validation errors | Concurrent edits across two machines + direct GitHub web edit merge cleanly or surface exact conflict/validation UI |
+| Phase | Status | Scope | Exit criteria |
+|---|---|---|---|
+| **S1: Projection + Local Snapshot** | Done | `resume-sync` format/import/validation + `sync_state` schema; unit tests proving lossless round-trip of a populated `Store` (all synced tables) | `export -> fresh Store -> import -> export` is byte-identical |
+| **S2: Backup & Restore** | Done | GitHub API client (`Remote`), `private == true` guardrail, Device Flow + PAT in Keychain, create/link repo, push & fresh-machine restore (Settings -> Sync and `/welcome` Experience step) | Full backup from Mac A -> clean restore onto Mac B (or Windows) during `/welcome` or Settings works end-to-end |
+| **S3: Two-Way Sync & Human Edits** | Done | Three-way merge, structural `Bank` merge, deletions, SQLite update hook + debounced auto-push (30 s / 2 min max), launch & throttled focus pull (ETag `If-None-Match`), bounded 3 s push on quit, sidebar foot status indicator, conflict UI, human-edit validation errors | Concurrent edits across two machines + direct GitHub web edit merge cleanly or surface exact conflict/validation UI |

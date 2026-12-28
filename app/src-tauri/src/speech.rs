@@ -61,15 +61,18 @@ fn restarted(before: &str, now: &str) -> bool {
 }
 
 fn denied(pane: PrivacyPane) -> SpeechStatus {
-    let (what, name) = match pane {
-        PrivacyPane::Microphone => ("The microphone", "Microphone"),
-        PrivacyPane::Speech => ("Speech recognition", "Speech Recognition"),
+    let (what, mac_name, win_name) = match pane {
+        PrivacyPane::Microphone => ("The microphone", "Microphone", "Microphone"),
+        PrivacyPane::Speech => ("Speech recognition", "Speech Recognition", "Speech"),
+    };
+    let where_to = if cfg!(target_os = "windows") {
+        format!("Settings → Privacy & security → {win_name}")
+    } else {
+        format!("System Settings → Privacy & Security → {mac_name}")
     };
     SpeechStatus {
         state: SpeechState::Denied,
-        reason: Some(format!(
-            "{what} is off for gliide. Turn it on in System Settings → Privacy & Security → {name}."
-        )),
+        reason: Some(format!("{what} is off for gliide. Turn it on in {where_to}.")),
         pane: Some(pane),
     }
 }
@@ -82,31 +85,56 @@ fn unavailable(reason: &str) -> SpeechStatus {
     }
 }
 
-/// System Settings → Privacy & Security, on `pane`.
+/// Opens OS microphone or speech privacy settings.
 pub fn open_settings(handle: &AppHandle, pane: PrivacyPane) -> Result<()> {
-    use tauri_plugin_opener::OpenerExt;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
 
-    let url = match pane {
-        PrivacyPane::Microphone => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        }
-        PrivacyPane::Speech => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"
-        }
-    };
-    handle
-        .opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| AppError::other(format!("Couldn’t open System Settings: {e}")))
+        let url = if cfg!(target_os = "windows") {
+            match pane {
+                PrivacyPane::Microphone => "ms-settings:privacy-microphone",
+                PrivacyPane::Speech => "ms-settings:privacy-speech",
+            }
+        } else {
+            match pane {
+                PrivacyPane::Microphone => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                }
+                PrivacyPane::Speech => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"
+                }
+            }
+        };
+        let label = if cfg!(target_os = "windows") {
+            "Windows Settings"
+        } else {
+            "System Settings"
+        };
+        handle
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|e| AppError::other(format!("Couldn’t open {label}: {e}")))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (handle, pane);
+        Err(AppError::other(
+            "Speech privacy settings aren’t available on this platform.",
+        ))
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use mac::{cancel, start, status, stop};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub use win::{cancel, start, status, stop};
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub use other::{cancel, start, status, stop};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod other {
     use super::*;
     use crate::dto::Heard;
@@ -126,6 +154,311 @@ mod other {
     }
 
     pub fn cancel() {}
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::oneshot;
+    use windows::Foundation::TypedEventHandler;
+    use windows::Media::SpeechRecognition::{
+        SpeechContinuousRecognitionCompletedEventArgs, SpeechContinuousRecognitionMode,
+        SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession,
+        SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognitionResultStatus,
+        SpeechRecognizer,
+    };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::core::Ref;
+
+    use super::{Hear, Transcript, denied, unavailable, words};
+    use crate::dto::{Heard, Hearing, PrivacyPane, SpeechState, SpeechStatus, Spoken};
+    use crate::error::{AppError, Result};
+    use crate::state::lock;
+
+    /// The longest answer heard in one go; the microphone closes after it, keeping what was heard.
+    const MAX: Duration = Duration::from_secs(10 * 60);
+    /// How long Windows Speech may take to emit its final utterance after closing the session.
+    const FINISH: Duration = Duration::from_secs(5);
+
+    /// `SPERR_SPEECH_PRIVACY_POLICY_NOT_ACCEPTED` (Online Speech Recognition disabled in Windows Privacy settings).
+    const HRES_SPEECH_PRIVACY: i32 = 0x8004_5509u32 as i32;
+    /// `E_ACCESSDENIED` (microphone access denied in Windows Privacy settings).
+    const HRES_ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
+    /// `SPERR_NO_AUDIO_CAPTURE` / audio device unavailable.
+    const HRES_NO_MIC: i32 = 0x8004_55BCu32 as i32;
+
+    struct Session {
+        end: mpsc::Sender<End>,
+        done: oneshot::Receiver<Result<Heard>>,
+    }
+
+    enum End {
+        Stop,
+        Cancel,
+    }
+
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+    fn map_win_error(err: &windows::core::Error) -> SpeechStatus {
+        let code = err.code().0;
+        if code == HRES_SPEECH_PRIVACY {
+            denied(PrivacyPane::Speech)
+        } else if code == HRES_ACCESS_DENIED {
+            denied(PrivacyPane::Microphone)
+        } else if code == HRES_NO_MIC {
+            unavailable("There’s no microphone available for Windows Speech Recognition.")
+        } else {
+            unavailable(
+                "Windows Speech Recognition isn’t ready. Turn on Speech in Settings → Privacy & security → Speech.",
+            )
+        }
+    }
+
+    pub fn status() -> SpeechStatus {
+        // SAFETY: safe to call per thread; returns S_OK, S_FALSE, or RPC_E_CHANGED_MODE.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        match SpeechRecognizer::new() {
+            Ok(recognizer) => {
+                let _ = recognizer.Close();
+                SpeechStatus {
+                    state: SpeechState::Ready,
+                    reason: None,
+                    pane: None,
+                }
+            }
+            Err(e) => map_win_error(&e),
+        }
+    }
+
+    pub async fn start(hear: Hear, _hints: Vec<String>) -> Result<()> {
+        cancel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (end_tx, end_rx) = mpsc::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("gliide-speech".into())
+            .spawn(move || run(hear, ready_tx, end_rx, done_tx))
+            .map_err(|e| AppError::other(format!("Couldn’t open the microphone: {e}")))?;
+        ready_rx
+            .await
+            .map_err(|_| AppError::other("Couldn’t open the microphone"))??;
+        *lock(&SESSION) = Some(Session {
+            end: end_tx,
+            done: done_rx,
+        });
+        Ok(())
+    }
+
+    pub async fn stop() -> Result<Heard> {
+        let Some(s) = lock(&SESSION).take() else {
+            return Err(AppError::other("The microphone isn’t open"));
+        };
+        let _ = s.end.send(End::Stop);
+        s.done
+            .await
+            .map_err(|_| AppError::other("The microphone closed without an answer"))?
+    }
+
+    pub fn cancel() {
+        if let Some(s) = lock(&SESSION).take() {
+            let _ = s.end.send(End::Cancel);
+        }
+    }
+
+    struct Shared {
+        transcript: Mutex<Transcript>,
+        closing: AtomicBool,
+        finished: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    fn run(
+        hear: Hear,
+        ready: oneshot::Sender<Result<()>>,
+        end: mpsc::Receiver<End>,
+        done: oneshot::Sender<Result<Heard>>,
+    ) {
+        // SAFETY: initialize MTA COM for WinRT SpeechRecognizer on this dedicated worker thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+
+        let recognizer = match SpeechRecognizer::new() {
+            Ok(r) => r,
+            Err(e) => {
+                let status = map_win_error(&e);
+                let _ = ready.send(Err(AppError::other(
+                    status.reason.unwrap_or_else(|| e.to_string()),
+                )));
+                return;
+            }
+        };
+
+        let compiled = recognizer
+            .CompileConstraintsAsync()
+            .and_then(|op| op.join());
+        if let Err(e) = compiled {
+            let status = map_win_error(&e);
+            let _ = recognizer.Close();
+            let _ = ready.send(Err(AppError::other(
+                status.reason.unwrap_or_else(|| e.to_string()),
+            )));
+            return;
+        }
+
+        let session = match recognizer.ContinuousRecognitionSession() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = recognizer.Close();
+                let _ = ready.send(Err(AppError::other(format!(
+                    "Couldn’t start continuous speech recognition: {e}"
+                ))));
+                return;
+            }
+        };
+
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            transcript: Mutex::new(Transcript::default()),
+            closing: AtomicBool::new(false),
+            finished: Mutex::new(Some(finished_tx)),
+        });
+
+        let hyp_hear = Arc::clone(&hear);
+        let hyp_shared = Arc::clone(&shared);
+        let hyp_token = recognizer.HypothesisGenerated(&TypedEventHandler::<
+            SpeechRecognizer,
+            SpeechRecognitionHypothesisGeneratedEventArgs,
+        >::new(move |_, args: Ref<SpeechRecognitionHypothesisGeneratedEventArgs>| {
+            if let Some(args) = args.as_ref()
+                && let Ok(hyp) = args.Hypothesis()
+                && let Ok(text) = hyp.Text()
+            {
+                let mut t = lock(&hyp_shared.transcript);
+                t.heard(&text.to_string());
+                let full = t.text();
+                drop(t);
+                if !hyp_shared.closing.load(Ordering::SeqCst) {
+                    hyp_hear(Hearing {
+                        text: full,
+                        stopped: false,
+                    });
+                }
+            }
+            Ok(())
+        }));
+
+        let res_hear = Arc::clone(&hear);
+        let res_shared = Arc::clone(&shared);
+        let res_token = session.ResultGenerated(&TypedEventHandler::<
+            SpeechContinuousRecognitionSession,
+            SpeechContinuousRecognitionResultGeneratedEventArgs,
+        >::new(move |_, args: Ref<SpeechContinuousRecognitionResultGeneratedEventArgs>| {
+            if let Some(args) = args.as_ref()
+                && let Ok(res) = args.Result()
+                && res.Status().ok() == Some(SpeechRecognitionResultStatus::Success)
+                && let Ok(text) = res.Text()
+            {
+                let mut t = lock(&res_shared.transcript);
+                let phrase = text.to_string();
+                let phrase = phrase.trim();
+                if !phrase.is_empty() {
+                    t.kept.push(phrase.to_owned());
+                    t.current.clear();
+                }
+                let full = t.text();
+                drop(t);
+                if !res_shared.closing.load(Ordering::SeqCst) {
+                    res_hear(Hearing {
+                        text: full,
+                        stopped: false,
+                    });
+                }
+            }
+            Ok(())
+        }));
+
+        let comp_hear = Arc::clone(&hear);
+        let comp_shared = Arc::clone(&shared);
+        let comp_token = session.Completed(&TypedEventHandler::<
+            SpeechContinuousRecognitionSession,
+            SpeechContinuousRecognitionCompletedEventArgs,
+        >::new(move |_, _| {
+            if !comp_shared.closing.load(Ordering::SeqCst) {
+                let text = lock(&comp_shared.transcript).text();
+                comp_hear(Hearing {
+                    text,
+                    stopped: true,
+                });
+            }
+            if let Some(tx) = lock(&comp_shared.finished).take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }));
+
+        if let Err(e) = session
+            .StartWithModeAsync(SpeechContinuousRecognitionMode::Default)
+            .and_then(|op| op.join())
+        {
+            let status = map_win_error(&e);
+            let _ = recognizer.Close();
+            let _ = ready.send(Err(AppError::other(
+                status.reason.unwrap_or_else(|| e.to_string()),
+            )));
+            return;
+        }
+
+        let started = Instant::now();
+        let first = if ready.send(Ok(())).is_err() {
+            Err(RecvTimeoutError::Disconnected)
+        } else {
+            end.recv_timeout(MAX)
+        };
+        let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        shared.closing.store(true, Ordering::SeqCst);
+
+        let how = match first {
+            Ok(how) => how,
+            Err(RecvTimeoutError::Timeout) => {
+                let text = lock(&shared.transcript).text();
+                hear(Hearing {
+                    text,
+                    stopped: true,
+                });
+                end.recv_timeout(MAX).unwrap_or(End::Cancel)
+            }
+            Err(RecvTimeoutError::Disconnected) => End::Cancel,
+        };
+
+        match how {
+            End::Cancel => {
+                let _ = session.CancelAsync().and_then(|op| op.join());
+            }
+            End::Stop => {
+                let _ = session.StopAsync().and_then(|op| op.join());
+                let _ = finished_rx.recv_timeout(FINISH);
+                let text = lock(&shared.transcript).text();
+                let words = words(&text);
+                let _ = done.send(Ok(Heard {
+                    text,
+                    spoken: Spoken { ms, words },
+                }));
+            }
+        }
+
+        if let Ok(tok) = hyp_token {
+            let _ = recognizer.RemoveHypothesisGenerated(tok);
+        }
+        if let Ok(tok) = res_token {
+            let _ = session.RemoveResultGenerated(tok);
+        }
+        if let Ok(tok) = comp_token {
+            let _ = session.RemoveCompleted(tok);
+        }
+        let _ = recognizer.Close();
+    }
 }
 
 #[cfg(target_os = "macos")]
