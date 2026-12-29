@@ -1,6 +1,8 @@
 name: Release Windows
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -13,9 +15,6 @@ on:
         required: false
         type: boolean
         default: false
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: write
@@ -59,6 +58,9 @@ jobs:
           }
 
           $requested = "${{ inputs.version }}".Trim().TrimStart("v")
+          if (-not $requested -and "${{ github.event_name }}" -eq "release") {
+            $requested = "${{ github.event.release.tag_name }}".Trim().TrimStart("v")
+          }
           if (-not $requested -and "${{ github.ref_type }}" -eq "tag") {
             $requested = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -148,7 +150,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish to GitHub Release (merge latest.json without clobbering macOS)
-        if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -158,6 +160,10 @@ jobs:
           $exeName = "${{ steps.stage.outputs.exe_name }}"
 
           if ("${{ steps.stage.outputs.has_sig }}" -ne "true") {
+            if ("${{ github.event_name }}" -eq "release") {
+              Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; skipped uploading Windows installer and merging latest.json on release $tag. Configure the secret or sign the uploaded artifact manually (see RELEASING.md)."
+              exit 0
+            }
             throw "Cannot publish without a signed updater artifact (.sig). Configure TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets first."
           }
 
@@ -181,6 +187,9 @@ jobs:
             --input "dist-windows/windows-x86_64.json" `
             --version "$version" `
             --out "dist-windows/latest.json"
+          if ($LASTEXITCODE -ne 0) {
+            throw "merge-latest-json.mjs failed with exit code $LASTEXITCODE"
+          }
 
           Write-Host "Merged latest.json:"
           Get-Content "dist-windows/latest.json"
@@ -188,5 +197,6 @@ jobs:
           gh release upload "$tag" `
             "dist-windows/$exeName" `
             "dist-windows/$exeName.sig" `
+            "dist-windows/checksums-windows.txt" `
             "dist-windows/latest.json" `
             --clobber

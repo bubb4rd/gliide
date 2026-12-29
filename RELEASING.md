@@ -9,10 +9,6 @@ credentials; a local `pnpm tauri build` from `app/` is unsigned, which is fine o
 Bump the version in `app/package.json`, `app/src-tauri/Cargo.toml`, and `app/src-tauri/tauri.conf.json` (both release
 scripts refuse to run while they differ); commit, tag `vX.Y.Z`, and push both.
 
-Pushing a `vX.Y.Z` tag automatically runs `.github/workflows/release-windows.yml` in **artifact-only** mode, producing
-the Windows NSIS installer (`*-setup.exe`), updater signature (`*-setup.exe.sig`, when updater secrets are set),
-checksums, and `windows-x86_64.json` without modifying any GitHub Release.
-
 ## 2. Build and publish macOS
 
 Run `pnpm release:mac` from `app/`, with `RELEASE_NOTES` set to show beside the update in Settings → About. It needs:
@@ -34,26 +30,39 @@ release without it updates no one. The release's notes are also what the first l
 
 ## 3. Attach Windows and merge `latest.json`
 
-Once the GitHub release `vX.Y.Z` exists with the macOS assets:
+Publishing a GitHub Release automatically triggers `.github/workflows/release-windows.yml`, which builds the Windows
+`x86_64` NSIS installer and uploads the `gliide-windows-x86_64-vX.Y.Z` workflow artifact:
 
-- **Option A — GitHub Actions (recommended):** Run **Actions → Release Windows → Run workflow** with `version: X.Y.Z`
-  and `publish: true`. The workflow builds the Windows `x86_64` NSIS installer, signs the updater artifact with
-  `TAURI_SIGNING_PRIVATE_KEY`, downloads the existing `latest.json` from `vX.Y.Z`, merges `windows-x86_64` into it via
-  `app/scripts/merge-latest-json.mjs` (preserving `darwin-aarch64` / `darwin-x86_64`), and uploads `*-setup.exe`,
-  `*-setup.exe.sig`, and the merged `latest.json`.
-- **Option B — Manual local merge:** Download the `gliide-windows-x86_64-vX.Y.Z` workflow artifact from the tag run,
-  merge its `windows-x86_64.json` into the macOS `latest.json`, and upload:
+- **Automatic (recommended, when updater secrets are set):** When `TAURI_SIGNING_PRIVATE_KEY` (and
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, if the key has a passphrase) are configured in GitHub Actions secrets, the
+  workflow signs the updater artifact, downloads the existing `latest.json` from `vX.Y.Z`, merges `windows-x86_64` into
+  it via `app/scripts/merge-latest-json.mjs` (preserving `darwin-aarch64` / `darwin-x86_64`), and uploads
+  `*-setup.exe`, `*-setup.exe.sig`, `checksums-windows.txt`, and the merged `latest.json`. To re-run or attach Windows
+  assets to an existing release manually, run **Actions → Release Windows → Run workflow** with `version: X.Y.Z` and
+  `publish: true` (leave `publish: false` for an artifact-only test build).
+- **Manual local sign & merge (when updater secrets are not set in CI):** Without `TAURI_SIGNING_PRIVATE_KEY`, the
+  release run still uploads an unsigned `gliide-windows-x86_64-vX.Y.Z` artifact and skips publishing with a warning.
+  Download the artifact, sign the installer with `~/.tauri/gliide-updater.key`, merge it into the macOS `latest.json`,
+  and upload:
 
   ```sh
+  pnpm --dir app tauri signer sign \
+    -f ~/.tauri/gliide-updater.key \
+    --app-version X.Y.Z \
+    path/to/dist-windows/gliide_X.Y.Z_x64-setup.exe
+
   node app/scripts/merge-latest-json.mjs \
     --base path/to/macos/latest.json \
-    --input path/to/dist-windows/windows-x86_64.json \
     --version X.Y.Z \
+    --platform windows-x86_64 \
+    --url https://github.com/bubb4rd/gliide/releases/download/vX.Y.Z/gliide_X.Y.Z_x64-setup.exe \
+    --sig-file path/to/dist-windows/gliide_X.Y.Z_x64-setup.exe.sig \
     --out latest.json
 
   gh release upload vX.Y.Z \
-    path/to/dist-windows/*-setup.exe \
-    path/to/dist-windows/*-setup.exe.sig \
+    path/to/dist-windows/gliide_X.Y.Z_x64-setup.exe \
+    path/to/dist-windows/gliide_X.Y.Z_x64-setup.exe.sig \
+    path/to/dist-windows/checksums-windows.txt \
     latest.json \
     --clobber
   ```

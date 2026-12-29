@@ -91,8 +91,25 @@ pub async fn check(app: &AppHandle) -> UpdateStatus {
         Err(e) => put(app, |s| {
             s.state = UpdateState::Idle;
             s.checked_at = checked_at;
-            s.error = Some(format!("Couldn’t check for updates: {e}"));
+            s.error = Some(check_error(&e));
         }),
+    }
+}
+
+/// Turns a check failure into a clear sentence for Settings → About and Startup.
+fn check_error(e: &tauri_plugin_updater::Error) -> String {
+    match e {
+        tauri_plugin_updater::Error::TargetNotFound(_) | tauri_plugin_updater::Error::TargetsNotFound(_) => {
+            let platform = if cfg!(target_os = "windows") {
+                "a Windows build"
+            } else if cfg!(target_os = "macos") {
+                "a macOS build"
+            } else {
+                "a build for this platform"
+            };
+            format!("The newest release doesn’t have {platform} yet. Check again shortly.")
+        }
+        other => format!("Couldn’t check for updates: {other}"),
     }
 }
 
@@ -150,5 +167,37 @@ pub async fn schedule(app: AppHandle) {
             check(&app).await;
         }
         tokio::time::sleep(TICK).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_error;
+    use tauri_plugin_updater::Error;
+
+    #[test]
+    fn missing_platform_explains_build_not_published_yet() {
+        let single = check_error(&Error::TargetNotFound("windows-x86_64".into()));
+        let fallback = check_error(&Error::TargetsNotFound(vec![
+            "windows-x86_64-nsis".into(),
+            "windows-x86_64".into(),
+        ]));
+        assert_eq!(single, fallback);
+        assert!(single.starts_with("The newest release doesn’t have "));
+        assert!(single.ends_with(" yet. Check again shortly."));
+        if cfg!(target_os = "windows") {
+            assert!(single.contains("a Windows build"));
+        } else if cfg!(target_os = "macos") {
+            assert!(single.contains("a macOS build"));
+        }
+    }
+
+    #[test]
+    fn other_errors_keep_generic_prefix() {
+        let msg = check_error(&Error::ReleaseNotFound);
+        assert_eq!(
+            msg,
+            "Couldn’t check for updates: Could not fetch a valid release JSON from the remote"
+        );
     }
 }
